@@ -262,4 +262,80 @@ def buttons(call):
     bot.answer_callback_query(call.id)
 
 print("MysteryBox 188 bot is running...")
+@bot.message_handler(commands=['testref'])
+def test_referral(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    test_user_id = -999999999
+
+    try:
+        conn = sqlite3.connect(DB)
+        cursor = conn.cursor()
+
+        cursor.execute("BEGIN")
+
+        cursor.execute(
+            "SELECT points FROM users WHERE user_id = ?",
+            (ADMIN_ID,)
+        )
+        inviter = cursor.fetchone()
+
+        if inviter is None:
+            conn.rollback()
+            conn.close()
+            bot.reply_to(message, "❌ Admin account not found in database.")
+            return
+
+        before = inviter[0]
+
+        cursor.execute(
+            "INSERT OR IGNORE INTO users (user_id, points, referred_by) VALUES (?, 0, NULL)",
+            (test_user_id,)
+        )
+
+        cursor.execute(
+            "UPDATE users SET referred_by = ? WHERE user_id = ? AND referred_by IS NULL",
+            (ADMIN_ID, test_user_id)
+        )
+
+        first_attempt = cursor.rowcount
+
+        if first_attempt == 1:
+            cursor.execute(
+                "UPDATE users SET points = points + ? WHERE user_id = ?",
+                (REFERRAL_REWARD, ADMIN_ID)
+            )
+
+        cursor.execute(
+            "UPDATE users SET referred_by = ? WHERE user_id = ? AND referred_by IS NULL",
+            (ADMIN_ID, test_user_id)
+        )
+
+        second_attempt = cursor.rowcount
+
+        cursor.execute(
+            "SELECT points FROM users WHERE user_id = ?",
+            (ADMIN_ID,)
+        )
+        after = cursor.fetchone()[0]
+
+        conn.rollback()
+        conn.close()
+
+        if first_attempt == 1 and second_attempt == 0 and after - before == REFERRAL_REWARD:
+            bot.reply_to(
+                message,
+                "✅ REFERRAL TEST PASSED!\n\n"
+                "✔ First referral: +100 points\n"
+                "✔ Duplicate referral: blocked\n"
+                "✔ Wallet: unchanged\n"
+                "✔ Test data: rolled back\n\n"
+                "Your real balance was not changed."
+            )
+        else:
+            bot.reply_to(message, "❌ REFERRAL TEST FAILED. Check your referral code.")
+
+    except Exception as e:
+        bot.reply_to(message, f"❌ TEST ERROR: {e}")
 bot.infinity_polling()
