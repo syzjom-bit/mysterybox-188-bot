@@ -1,6 +1,6 @@
 
 import os
-import sqlite3
+import psycopg
 import random
 import re
 import html
@@ -12,10 +12,12 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 # MysteryBox 188
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-DB = os.getenv("DB_PATH", "mysterybox.db")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not TOKEN:
     raise ValueError("Missing BOT_TOKEN environment variable")
+if not DATABASE_URL:
+    raise ValueError("Missing DATABASE_URL environment variable")
 if ADMIN_ID == 0:
     raise ValueError("Missing or invalid ADMIN_ID environment variable")
 
@@ -28,85 +30,106 @@ REFERRAL_REWARD = 100
 DAILY_BONUS = 5
 PH_TIMEZONE = timezone(timedelta(hours=8))  # Philippines time
 
-# ---------------- DATABASE ----------------
+# ---------------- DATABASE (SUPABASE POSTGRESQL) ----------------
+
+class DBConnection:
+    """Small compatibility wrapper for psycopg with SQLite-style ? placeholders."""
+    def __init__(self):
+        self.conn = psycopg.connect(DATABASE_URL, sslmode="require")
+
+    def execute(self, sql, params=()):
+        return self.conn.execute(sql.replace("?", "%s"), params)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.conn.commit()
+            else:
+                self.conn.rollback()
+        finally:
+            self.conn.close()
+
+    def rollback(self):
+        self.conn.rollback()
+
+    def close(self):
+        self.conn.close()
+
 
 def connect():
-    db = sqlite3.connect(DB, timeout=30)
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
+    return DBConnection()
+
 
 def setup():
     with connect() as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                points INTEGER DEFAULT 0,
-                referred_by INTEGER DEFAULT NULL
+                user_id BIGINT PRIMARY KEY,
+                points BIGINT NOT NULL DEFAULT 0,
+                referred_by BIGINT DEFAULT NULL,
+                daily_claim_date TEXT,
+                referral_rewarded INTEGER NOT NULL DEFAULT 0
             )
         """)
-        user_cols = {row[1] for row in db.execute("PRAGMA table_info(users)")}
-        if "daily_claim_date" not in user_cols:
-            db.execute("ALTER TABLE users ADD COLUMN daily_claim_date TEXT")
-        # Legacy referrals were paid immediately by the previous version.
-        # Mark them as paid to prevent duplicate rewards after this upgrade.
-        if "referral_rewarded" not in user_cols:
-            db.execute("ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0")
-            db.execute("UPDATE users SET referral_rewarded=1 WHERE referred_by IS NOT NULL")
         db.execute("""
             CREATE TABLE IF NOT EXISTS withdrawals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                points INTEGER,
-                status TEXT DEFAULT 'Pending'
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                points BIGINT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Pending',
+                payout_details TEXT DEFAULT '',
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                processed_at TIMESTAMPTZ
             )
         """)
         db.execute("""
             CREATE TABLE IF NOT EXISTS completed_questions (
-                user_id INTEGER,
-                game TEXT,
-                question_id INTEGER,
+                user_id BIGINT NOT NULL,
+                game TEXT NOT NULL,
+                question_id INTEGER NOT NULL,
                 PRIMARY KEY (user_id, game, question_id)
             )
         """)
         db.execute("""
             CREATE TABLE IF NOT EXISTS banned_users (
-                user_id INTEGER PRIMARY KEY,
+                user_id BIGINT PRIMARY KEY,
                 reason TEXT DEFAULT ''
             )
         """)
-        # Add new columns without deleting existing withdrawal records.
-        cols = {row[1] for row in db.execute("PRAGMA table_info(withdrawals)")}
-        if "payout_details" not in cols:
-            db.execute("ALTER TABLE withdrawals ADD COLUMN payout_details TEXT DEFAULT ''")
-        if "created_at" not in cols:
-            db.execute("ALTER TABLE withdrawals ADD COLUMN created_at TEXT")
-        if "processed_at" not in cols:
-            db.execute("ALTER TABLE withdrawals ADD COLUMN processed_at TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_user_status ON withdrawals(user_id, status)")
 
+
 setup()
+
 
 def get_user(user_id):
     with connect() as db:
-        db.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (user_id,))
+        db.execute("INSERT INTO users(user_id) VALUES(?) ON CONFLICT (user_id) DO NOTHING", (user_id,))
         row = db.execute("SELECT points FROM users WHERE user_id=?", (user_id,)).fetchone()
         return row[0] if row else 0
+
 
 def add_points(user_id, amount):
     with connect() as db:
         db.execute("UPDATE users SET points=points+? WHERE user_id=?", (amount, user_id))
 
+
 def is_admin(user_id):
     return user_id == ADMIN_ID
+
 
 def is_banned(user_id):
     with connect() as db:
         return db.execute("SELECT 1 FROM banned_users WHERE user_id=?", (user_id,)).fetchone() is not None
 
+
 def ensure_user(user_id):
     with connect() as db:
-        db.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (user_id,))
+        db.execute("INSERT INTO users(user_id) VALUES(?) ON CONFLICT (user_id) DO NOTHING", (user_id,))
 
 # ---------------- QUESTIONS ----------------
 
@@ -483,7 +506,7 @@ def parse_admin_amount(message, command):
         if command == "addpoints":
             db.execute("UPDATE users SET points=points+? WHERE user_id=?", (amount, uid))
         elif command == "deductpoints":
-            db.execute("UPDATE users SET points=MAX(0,points-?) WHERE user_id=?", (amount, uid))
+            db.execute("UPDATE users SET points=GREATEST(0,points-?) WHERE user_id=?", (amount, uid))
         elif command == "setpoints":
             db.execute("UPDATE users SET points=? WHERE user_id=?", (amount, uid))
     bot.reply_to(message, f"✅ Balance updated for {uid}.")
@@ -508,7 +531,7 @@ def ban_command(message):
         bot.reply_to(message, "You cannot ban the admin account."); return
     reason = parts[2] if len(parts) == 3 else "Banned by admin"
     with connect() as db:
-        db.execute("INSERT OR REPLACE INTO banned_users(user_id,reason) VALUES(?,?)", (uid, reason))
+        db.execute("INSERT INTO banned_users(user_id,reason) VALUES(?,?) ON CONFLICT (user_id) DO UPDATE SET reason=EXCLUDED.reason", (uid, reason))
     bot.reply_to(message, f"🚫 User {uid} banned.")
 
 @bot.message_handler(commands=["unban"])
@@ -590,7 +613,7 @@ def callbacks(call):
         correct = choice == q["correct"]
         with connect() as db:
             cur = db.execute(
-                "INSERT OR IGNORE INTO completed_questions(user_id,game,question_id) VALUES(?,?,?)",
+                "INSERT INTO completed_questions(user_id,game,question_id) VALUES(?,?,?) ON CONFLICT (user_id,game,question_id) DO NOTHING",
                 (uid, game, qid)
             )
             if cur.rowcount != 1:
@@ -692,7 +715,7 @@ def callbacks(call):
             exists = db.execute("SELECT 1 FROM users WHERE user_id=?", (target,)).fetchone()
             if exists:
                 delta = 100 if action == "add100" else -100
-                db.execute("UPDATE users SET points=MAX(0,points+?) WHERE user_id=?", (delta, target))
+                db.execute("UPDATE users SET points=GREATEST(0,points+?) WHERE user_id=?", (delta, target))
         bot.send_message(chat_id, "Balance updated." if exists else "User not found.")
     elif data.startswith("admin:ban:") or data.startswith("admin:unban:"):
         action, target = data.split(":")[1], int(data.split(":")[2])
@@ -701,7 +724,7 @@ def callbacks(call):
         else:
             with connect() as db:
                 if action == "ban":
-                    db.execute("INSERT OR REPLACE INTO banned_users(user_id,reason) VALUES(?,?)", (target, "Banned by admin"))
+                    db.execute("INSERT INTO banned_users(user_id,reason) VALUES(?,?) ON CONFLICT (user_id) DO UPDATE SET reason=EXCLUDED.reason", (target, "Banned by admin"))
                 else:
                     db.execute("DELETE FROM banned_users WHERE user_id=?", (target,))
             bot.send_message(chat_id, f"User {target}: {action} complete.")
@@ -920,10 +943,10 @@ def handle_pending_action(message):
                 bot.reply_to(message, "You already have a pending withdrawal.")
                 return
             cur = db.execute(
-                "INSERT INTO withdrawals(user_id,points,status,payout_details,created_at) VALUES(?,?,'Pending',?,CURRENT_TIMESTAMP)",
+                "INSERT INTO withdrawals(user_id,points,status,payout_details,created_at) VALUES(?,?,'Pending',?,CURRENT_TIMESTAMP) RETURNING id",
                 (uid, amount, details)
             )
-            wid = cur.lastrowid
+            wid = cur.fetchone()[0]
         pending_actions.pop(uid, None)
         bot.reply_to(
             message,
@@ -966,22 +989,20 @@ def test_referral(message):
     test_user_id = -999999999
     try:
         get_user(ADMIN_ID)
-        conn = sqlite3.connect(DB, timeout=30)
-        cursor = conn.cursor()
-        cursor.execute("BEGIN")
-        cursor.execute("SELECT points FROM users WHERE user_id=?", (ADMIN_ID,))
-        before = cursor.fetchone()[0]
-        cursor.execute("INSERT OR IGNORE INTO users(user_id,points,referred_by) VALUES(?,0,NULL)", (test_user_id,))
-        cursor.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ADMIN_ID, test_user_id))
-        first = cursor.rowcount
-        if first == 1:
-            cursor.execute("UPDATE users SET points=points+? WHERE user_id=?", (REFERRAL_REWARD, ADMIN_ID))
-        cursor.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ADMIN_ID, test_user_id))
-        second = cursor.rowcount
-        cursor.execute("SELECT points FROM users WHERE user_id=?", (ADMIN_ID,))
-        after = cursor.fetchone()[0]
-        conn.rollback()
-        conn.close()
+        conn = connect()
+        try:
+            before = conn.execute("SELECT points FROM users WHERE user_id=?", (ADMIN_ID,)).fetchone()[0]
+            conn.execute("INSERT INTO users(user_id,points,referred_by) VALUES(?,0,NULL) ON CONFLICT (user_id) DO NOTHING", (test_user_id,))
+            cur = conn.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ADMIN_ID, test_user_id))
+            first = cur.rowcount
+            if first == 1:
+                conn.execute("UPDATE users SET points=points+? WHERE user_id=?", (REFERRAL_REWARD, ADMIN_ID))
+            cur = conn.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ADMIN_ID, test_user_id))
+            second = cur.rowcount
+            after = conn.execute("SELECT points FROM users WHERE user_id=?", (ADMIN_ID,)).fetchone()[0]
+            conn.rollback()
+        finally:
+            conn.close()
         if first == 1 and second == 0 and after-before == REFERRAL_REWARD:
             bot.reply_to(message, "✅ REFERRAL TEST PASSED!\nFirst reward works; duplicate blocked; real wallet unchanged.")
         else:
