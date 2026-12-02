@@ -270,6 +270,7 @@ def test_referral(message):
     test_user_id = -999999999
 
     try:
+        get_user(ADMIN_ID)
         conn = sqlite3.connect(DB)
         cursor = conn.cursor()
 
