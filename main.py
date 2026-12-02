@@ -119,6 +119,36 @@ def setup():
 
 setup()
 
+# Persistent platform settings and one-time Mystery Challenge progress.
+with connect() as db:
+    db.execute("CREATE TABLE IF NOT EXISTS app_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('min_withdrawal','2000') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("""CREATE TABLE IF NOT EXISTS mystery188_progress (
+        user_id BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+        next_round INTEGER NOT NULL DEFAULT 1,
+        completed BOOLEAN NOT NULL DEFAULT FALSE,
+        total_earned BIGINT NOT NULL DEFAULT 0,
+        started_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        completed_at TIMESTAMPTZ
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS mystery188_answers (
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        round_id INTEGER NOT NULL,
+        choice_index INTEGER NOT NULL,
+        is_correct BOOLEAN NOT NULL,
+        reward BIGINT NOT NULL DEFAULT 0,
+        answered_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(user_id, round_id)
+    )""")
+
+def get_min_withdrawal():
+    with connect() as db:
+        row = db.execute("SELECT setting_value FROM app_settings WHERE setting_key='min_withdrawal'").fetchone()
+    try:
+        return max(1, int(row[0])) if row else MIN_WITHDRAWAL
+    except (TypeError, ValueError):
+        return MIN_WITHDRAWAL
+
 
 def get_user(user_id):
     with connect() as db:
@@ -169,6 +199,137 @@ QUESTIONS = {
     ]
 }
 
+# ---------------- MYSTERY CHALLENGE 188 QUESTION BANK ----------------
+def build_mystery188_questions():
+    bank = []
+    # 47 arithmetic questions
+    for i in range(1, 48):
+        a = 12 + i * 3
+        b = 5 + i
+        op = i % 4
+        if op == 0:
+            q, ans = f"What is {a} + {b}?", a + b
+        elif op == 1:
+            q, ans = f"What is {a + b} - {b}?", a
+        elif op == 2:
+            x, y = 2 + (i % 9), 3 + (i % 7)
+            q, ans = f"What is {x} × {y}?", x * y
+        else:
+            x, y = 2 + (i % 8), 3 + (i % 6)
+            q, ans = f"What is {x*y} ÷ {x}?", y
+        opts = [ans, ans + 2, max(0, ans - 3), ans + 5]
+        shift = i % 4
+        opts = opts[shift:] + opts[:shift]
+        bank.append({"id": len(bank)+1, "category":"Math Challenge", "question":q, "options":[str(x) for x in opts], "correct":opts.index(ans)})
+
+    # Replace repeated arithmetic prompts with distinct, equally simple questions.
+    unique_math = [
+        ("What is 14 + 19?", 33),
+        ("What is 81 - 26?", 55),
+        ("What is 7 × 8?", 56),
+        ("What is 96 ÷ 8?", 12),
+        ("What is 45 + 28?", 73),
+        ("What is 100 - 37?", 63),
+    ]
+    for bank_index, (question, answer) in zip([26, 30, 34, 38, 42, 46], unique_math):
+        options = [answer, answer + 4, answer - 5, answer + 9]
+        shift = (bank_index + 1) % 4
+        options = options[shift:] + options[:shift]
+        bank[bank_index].update({
+            "question": question,
+            "options": [str(value) for value in options],
+            "correct": options.index(answer),
+        })
+
+    geography = [
+      ("What is the capital of Japan?",["Seoul","Tokyo","Beijing","Bangkok"],1),("What is the capital of France?",["Rome","Madrid","Paris","Berlin"],2),
+      ("Which country is famous for the pyramids of Giza?",["Egypt","Mexico","Greece","India"],0),("What is the capital of the Philippines?",["Cebu","Davao","Manila","Baguio"],2),
+      ("Which is the largest ocean?",["Atlantic","Indian","Arctic","Pacific"],3),("Which country has the city of Sydney?",["Canada","Australia","Ireland","Spain"],1),
+      ("What is the capital of South Korea?",["Seoul","Busan","Tokyo","Taipei"],0),("Which continent is Brazil in?",["Europe","Africa","South America","Asia"],2),
+      ("What is the capital of Italy?",["Athens","Rome","Lisbon","Vienna"],1),("Which country is shaped like a boot?",["Italy","Norway","Chile","Japan"],0),
+      ("What is the capital of Thailand?",["Hanoi","Manila","Bangkok","Jakarta"],2),("Mount Fuji is in which country?",["China","Japan","Nepal","India"],1),
+      ("Which is the largest continent?",["Africa","Europe","Asia","Australia"],2),("What is the capital of Canada?",["Toronto","Vancouver","Ottawa","Montreal"],2),
+      ("The Great Barrier Reef is near which country?",["Australia","Japan","Brazil","Kenya"],0),("What is the capital of Spain?",["Lisbon","Madrid","Barcelona","Seville"],1),
+      ("Which country has the Eiffel Tower?",["Germany","France","Belgium","Switzerland"],1),("What is the capital of Vietnam?",["Hanoi","Da Nang","Hue","Phnom Penh"],0),
+      ("Which U.S. state is known as the Sunshine State?",["Texas","California","Florida","Alaska"],2),("What is the capital of Germany?",["Munich","Hamburg","Frankfurt","Berlin"],3),
+      ("Which country is home to the Taj Mahal?",["Pakistan","India","Nepal","Sri Lanka"],1),("What is the capital of Indonesia?",["Jakarta","Bali","Bandung","Surabaya"],0),
+      ("Which desert is in northern Africa?",["Gobi","Mojave","Sahara","Atacama"],2),("What is the capital of the United Kingdom?",["Dublin","London","Edinburgh","Cardiff"],1),
+      ("Which country has the city of Dubai?",["Qatar","Oman","United Arab Emirates","Kuwait"],2),("What is the capital of China?",["Shanghai","Hong Kong","Beijing","Wuhan"],2),
+      ("Which ocean lies between Africa and Australia?",["Pacific","Indian","Arctic","Atlantic"],1),("What is the capital of Greece?",["Athens","Sofia","Rome","Istanbul"],0),
+      ("Which country is famous for tulips and windmills?",["Netherlands","Sweden","Poland","Portugal"],0),("What is the capital of Malaysia?",["Penang","Johor Bahru","Kuala Lumpur","Malacca"],2),
+      ("Which continent is the Sahara Desert in?",["Asia","Africa","Europe","Australia"],1),("What is the capital of New Zealand?",["Auckland","Christchurch","Wellington","Queenstown"],2),
+      ("Which country has the city of Bangkok?",["Laos","Cambodia","Thailand","Myanmar"],2),("What is the capital of Portugal?",["Porto","Lisbon","Madrid","Faro"],1),
+      ("Which mountain range includes Mount Everest?",["Andes","Alps","Himalayas","Rockies"],2),("What is the capital of Turkey?",["Istanbul","Ankara","Izmir","Antalya"],1),
+      ("Which country is known as the Land of the Rising Sun?",["China","Japan","Thailand","Vietnam"],1),("What is the capital of Russia?",["Moscow","Kiev","Minsk","Warsaw"],0),
+      ("Which U.S. city is known for the Statue of Liberty?",["Boston","New York City","Chicago","Miami"],1),("What is the capital of Singapore?",["Singapore","Kuala Lumpur","Jakarta","Manila"],0),
+      ("Which country has the ancient city of Petra?",["Jordan","Egypt","Turkey","Iran"],0),("What is the capital of Norway?",["Stockholm","Oslo","Helsinki","Copenhagen"],1),
+      ("Which continent is Argentina in?",["Africa","Asia","South America","Europe"],2),("What is the capital of Mexico?",["Cancun","Guadalajara","Mexico City","Monterrey"],2),
+      ("Which country has the city of Zurich?",["Austria","Switzerland","Belgium","Denmark"],1),("What is the capital of Iceland?",["Reykjavik","Oslo","Helsinki","Tallinn"],0),
+      ("Which sea separates Europe and Africa?",["Caribbean Sea","Mediterranean Sea","Baltic Sea","Red Sea"],1)]
+    for q,opts,correct in geography:
+        bank.append({"id":len(bank)+1,"category":"General Knowledge","question":q,"options":opts,"correct":correct})
+
+    science = [
+      ("Which planet is known as the Red Planet?",["Venus","Mars","Jupiter","Saturn"],1),("What gas do plants absorb?",["Oxygen","Nitrogen","Carbon dioxide","Helium"],2),
+      ("What is H2O commonly called?",["Salt","Water","Hydrogen","Oxygen"],1),("Which organ pumps blood?",["Lungs","Brain","Heart","Liver"],2),
+      ("How many legs does an insect have?",["Four","Six","Eight","Ten"],1),("What is the closest star to Earth?",["Sirius","The Sun","Polaris","Vega"],1),
+      ("Which part of a plant absorbs water?",["Flower","Leaf","Root","Fruit"],2),("What force pulls objects toward Earth?",["Magnetism","Gravity","Friction","Electricity"],1),
+      ("Which planet is largest in our solar system?",["Earth","Saturn","Jupiter","Neptune"],2),("What do bees collect from flowers?",["Sand","Nectar","Leaves","Bark"],1),
+      ("Which blood cells help fight infection?",["Red cells","White cells","Platelets","Plasma"],1),("At what temperature does water freeze in Celsius?",["0°C","10°C","32°C","100°C"],0),
+      ("What is the center of an atom called?",["Electron","Nucleus","Cell","Molecule"],1),("Which vitamin is produced with sunlight exposure?",["Vitamin A","Vitamin B12","Vitamin C","Vitamin D"],3),
+      ("Which animal is a mammal?",["Frog","Shark","Dolphin","Crocodile"],2),("What is the chemical symbol for gold?",["Ag","Au","Fe","Go"],1),
+      ("Which gas do humans need to breathe?",["Carbon dioxide","Oxygen","Methane","Neon"],1),("How many chambers does a human heart have?",["Two","Three","Four","Five"],2),
+      ("Which planet has prominent rings?",["Mercury","Saturn","Mars","Earth"],1),("What is the hardest natural substance?",["Iron","Quartz","Diamond","Copper"],2),
+      ("Which sense organ detects sound?",["Eye","Ear","Nose","Skin"],1),("What is the process plants use to make food?",["Respiration","Photosynthesis","Digestion","Fermentation"],1),
+      ("Which part of the body contains the brain?",["Chest","Skull","Spine","Pelvis"],1),("What is the boiling point of water at sea level?",["50°C","75°C","100°C","150°C"],2),
+      ("Which is Earth's natural satellite?",["Sun","Moon","Mars","Venus"],1),("What type of animal is a frog?",["Mammal","Amphibian","Reptile","Bird"],1),
+      ("Which metal is liquid at room temperature?",["Mercury","Iron","Aluminum","Gold"],0),("What is the basic unit of life?",["Atom","Cell","Tissue","Organ"],1),
+      ("Which planet is closest to the Sun?",["Venus","Earth","Mercury","Mars"],2),("What do we call animals that eat only plants?",["Carnivores","Herbivores","Omnivores","Predators"],1),
+      ("Which instrument measures temperature?",["Barometer","Thermometer","Compass","Ruler"],1),("What is the main gas in Earth's atmosphere?",["Oxygen","Carbon dioxide","Nitrogen","Hydrogen"],2),
+      ("Which organ helps humans breathe?",["Kidneys","Lungs","Stomach","Pancreas"],1),("What is frozen water called?",["Steam","Ice","Vapor","Mist"],1),
+      ("Which planet is famous for its Great Red Spot?",["Mars","Jupiter","Uranus","Venus"],1),("What do caterpillars become?",["Beetles","Butterflies","Spiders","Ants"],1),
+      ("Which part of the eye controls light entry?",["Iris","Retina","Cornea","Lens"],0),("What is the chemical symbol for oxygen?",["Ox","O","Og","Om"],1),
+      ("Which animal is known for echolocation?",["Bat","Horse","Elephant","Panda"],0),("What is the nearest planet to Earth on average often considered?",["Mercury","Neptune","Saturn","Jupiter"],0),
+      ("Which energy comes from the Sun?",["Solar","Tidal","Geothermal","Nuclear"],0),("What do we call a scientist who studies rocks?",["Biologist","Geologist","Astronomer","Meteorologist"],1),
+      ("Which part of the plant makes most of its food?",["Roots","Leaves","Stem","Seeds"],1),("How many bones are in a typical adult human body?",["106","206","306","406"],1),
+      ("Which gas is commonly used to fill party balloons safely?",["Helium","Oxygen","Chlorine","Carbon monoxide"],0),("What is the study of weather called?",["Geology","Meteorology","Ecology","Botany"],1),
+      ("Which planet is known for its blue color and strong winds?",["Neptune","Mercury","Mars","Venus"],0)]
+    for q,opts,correct in science:
+        bank.append({"id":len(bank)+1,"category":"Science & Nature","question":q,"options":opts,"correct":correct})
+
+    words = [
+      ("What does 'ancient' mean?",["Very old","Very loud","Very small","Very new"],0),("What is the opposite of 'generous'?",["Kind","Selfish","Helpful","Friendly"],1),
+      ("What does 'rapid' mean?",["Slow","Fast","Quiet","Weak"],1),("Which word means 'to begin'?",["Finish","Start","Pause","Forget"],1),
+      ("What is a synonym for 'happy'?",["Joyful","Angry","Tired","Nervous"],0),("What is the opposite of 'expand'?",["Grow","Stretch","Shrink","Increase"],2),
+      ("What does 'fragile' mean?",["Easily broken","Very heavy","Extremely hot","Waterproof"],0),("Which word means 'honest'?",["Truthful","Careless","Silent","Proud"],0),
+      ("What is the opposite of 'victory'?",["Success","Defeat","Reward","Effort"],1),("What does 'brief' mean?",["Short","Long","Complicated","Loud"],0),
+      ("Which word means 'to observe carefully'?",["Ignore","Inspect","Destroy","Borrow"],1),("What is a synonym for 'tiny'?",["Huge","Small","Wide","Tall"],1),
+      ("What does 'predict' mean?",["Describe the past","Say what may happen","Measure weight","Change direction"],1),("What is the opposite of 'include'?",["Contain","Add","Exclude","Accept"],2),
+      ("Which word means 'brave'?",["Courageous","Fearful","Lazy","Shy"],0),("What does 'assist' mean?",["Hinder","Help","Hide","Refuse"],1),
+      ("What is a synonym for 'silent'?",["Noisy","Quiet","Bright","Busy"],1),("What is the opposite of 'maximum'?",["Greatest","Minimum","Highest","Largest"],1),
+      ("What does 'frequent' mean?",["Rare","Happening often","Never","Accidental"],1),("Which word means 'to choose'?",["Select","Reject","Delay","Repeat"],0),
+      ("What is the opposite of 'transparent'?",["Clear","Opaque","Bright","Thin"],1),("What does 'reluctant' mean?",["Unwilling","Excited","Certain","Carefree"],0),
+      ("Which word means 'calm and peaceful'?",["Serene","Furious","Chaotic","Restless"],0),("What is a synonym for 'difficult'?",["Easy","Hard","Simple","Clear"],1),
+      ("What does 'accurate' mean?",["Correct","Late","Careless","Unclear"],0),("What is the opposite of 'increase'?",["Improve","Decrease","Multiply","Extend"],1),
+      ("Which word means 'to repair'?",["Damage","Fix","Break","Lose"],1),("What does 'purchase' mean?",["Sell","Buy","Give","Borrow"],1),
+      ("What is a synonym for 'intelligent'?",["Clever","Foolish","Weak","Sleepy"],0),("What is the opposite of 'accept'?",["Receive","Agree","Reject","Allow"],2),
+      ("What does 'enormous' mean?",["Tiny","Huge","Narrow","Brief"],1),("Which word means 'to look into'?",["Investigate","Ignore","Avoid","Forget"],0),
+      ("What is a synonym for 'begin'?",["Start","End","Stop","Close"],0),("What does 'fortunate' mean?",["Lucky","Unhappy","Careless","Unwell"],0),
+      ("What is the opposite of 'borrow'?",["Lend","Take","Keep","Owe"],0),("Which word means 'very tired'?",["Energetic","Exhausted","Curious","Excited"],1),
+      ("What does 'imitate' mean?",["Copy","Invent","Destroy","Measure"],0),("What is a synonym for 'protect'?",["Guard","Expose","Attack","Forget"],0),
+      ("What is the opposite of 'modern'?",["Current","Recent","Old-fashioned","New"],2),("What does 'combine' mean?",["Separate","Join together","Remove","Hide"],1),
+      ("Which word means 'a strong desire to learn'?",["Curiosity","Anger","Fear","Boredom"],0),("What is a synonym for 'assist'?",["Help","Prevent","Delay","Refuse"],0),
+      ("What does 'visible' mean?",["Able to be seen","Impossible to hear","Very heavy","Hard to move"],0),("What is the opposite of 'polite'?",["Courteous","Rude","Gentle","Respectful"],1),
+      ("Which word means 'to make something better'?",["Improve","Worsen","Ignore","Reduce"],0),("What does 'complete' mean?",["Finished","Missing","Broken","Started"],0),
+      ("What is a synonym for 'essential'?",["Necessary","Optional","Unusual","Extra"],0)]
+    for q,opts,correct in words:
+        bank.append({"id":len(bank)+1,"category":"Riddles & Word Skills","question":q,"options":opts,"correct":correct})
+    if len(bank) != 188:
+        raise RuntimeError(f"Mystery Challenge bank must contain 188 questions, got {len(bank)}")
+    return bank
+
+MYSTERY188_QUESTIONS = build_mystery188_questions()
+
 active_questions = {}
 pending_actions = {}  # in-memory conversation steps; pending withdrawals themselves are in SQLite
 broadcast_drafts = {}
@@ -216,6 +377,7 @@ def game_menu():
     kb.add(
         InlineKeyboardButton("🖼️ MYSTERY PICTURE", callback_data="picture"),
         InlineKeyboardButton("😀 EMOJI DECODE", callback_data="emoji"),
+        InlineKeyboardButton("🏆 MYSTERY CHALLENGE 188", callback_data="m188:menu"),
         InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home")
     )
     return kb
@@ -241,6 +403,8 @@ def admin_menu():
         InlineKeyboardButton("👥 Users", callback_data="admin:users:0"),
         InlineKeyboardButton("🏦 Withdrawals", callback_data="admin:withdrawals:0"),
         InlineKeyboardButton("📊 Statistics", callback_data="admin:stats"),
+        InlineKeyboardButton("⚙️ Withdrawal Limit", callback_data="admin:set_withdrawal"),
+        InlineKeyboardButton("🎮 Challenge Stats", callback_data="admin:challenge_stats"),
         InlineKeyboardButton("📣 Broadcast", callback_data="admin:broadcast"),
         InlineKeyboardButton("📖 Admin Help", callback_data="admin:help")
     )
@@ -297,6 +461,100 @@ def start_question(user_id, chat_id, game):
     else:
         bot.send_message(chat_id, f"😀 <b>EMOJI DECODE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn 50 Mystery Points.", parse_mode="HTML", reply_markup=markup)
 
+def challenge_unlocked(user_id):
+    if is_admin(user_id):
+        return True
+    with connect() as db:
+        valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
+    return valid >= 10
+
+def challenge_status(user_id):
+    with connect() as db:
+        row = db.execute("SELECT next_round,completed,total_earned FROM mystery188_progress WHERE user_id=?", (user_id,)).fetchone()
+    return row if row else (1, False, 0)
+
+def challenge_menu_text(user_id):
+    unlocked = challenge_unlocked(user_id)
+    next_round, completed, earned = challenge_status(user_id)
+    if completed:
+        status = "🏆 CHALLENGE COMPLETED — one-time challenge used"
+    elif unlocked:
+        status = f"🔓 UNLOCKED — next round {next_round}/188"
+    else:
+        with connect() as db:
+            valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
+        status = f"🔒 LOCKED — {valid}/10 valid referrals"
+    return ("🎮 <b>MYSTERY CHALLENGE 188</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "188 multiple-choice rounds • One-time challenge\n"
+            "Correct answer: random 1–5 MP • Wrong answer: 0 MP\n\n"
+            f"{status}\n⭐ Earned in this challenge: <b>{earned} MP</b>\n\n"
+            "Rewards are random per correct answer. Average expected reward is 1.8 MP per correct answer.")
+
+def challenge_menu_keyboard(user_id):
+    kb = InlineKeyboardMarkup(row_width=1)
+    if challenge_unlocked(user_id):
+        next_round, completed, _ = challenge_status(user_id)
+        if not completed:
+            kb.add(InlineKeyboardButton("▶️ CONTINUE CHALLENGE", callback_data="m188:continue"))
+    kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
+    return kb
+
+def send_challenge_round(user_id, chat_id):
+    ensure_user(user_id)
+    if not challenge_unlocked(user_id):
+        bot.send_message(chat_id, challenge_menu_text(user_id), parse_mode="HTML", reply_markup=challenge_menu_keyboard(user_id))
+        return
+    with connect() as db:
+        db.execute("INSERT INTO mystery188_progress(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING", (user_id,))
+        row = db.execute("SELECT next_round,completed,total_earned FROM mystery188_progress WHERE user_id=?", (user_id,)).fetchone()
+    round_id, completed, earned = row
+    if completed or round_id > 188:
+        bot.send_message(chat_id, "🏆 <b>MYSTERY CHALLENGE COMPLETED!</b>\nThis one-time challenge has already been completed.\n\n" f"Total earned: <b>{earned} MP</b>", parse_mode="HTML", reply_markup=back_to_home_menu())
+        return
+    q = MYSTERY188_QUESTIONS[round_id-1]
+    kb = InlineKeyboardMarkup(row_width=2)
+    for idx, option in enumerate(q["options"]):
+        kb.add(InlineKeyboardButton(f"{chr(65+idx)}. {option}", callback_data=f"m188:answer:{round_id}:{idx}"))
+    bot.send_message(chat_id,
+        f"🎮 <b>MYSTERY CHALLENGE 188</b>\nRound <b>{round_id}/188</b> • {html.escape(q['category'])}\n\n"
+        f"<b>{html.escape(q['question'])}</b>\n\nChoose your answer below. Correct answers earn a random 1–5 MP.",
+        parse_mode="HTML", reply_markup=kb)
+
+def submit_challenge_answer(user_id, chat_id, round_id, choice):
+    ensure_user(user_id)
+    if not challenge_unlocked(user_id):
+        bot.send_message(chat_id, challenge_menu_text(user_id), parse_mode="HTML")
+        return
+    if round_id < 1 or round_id > 188 or choice not in range(4):
+        return
+    q = MYSTERY188_QUESTIONS[round_id-1]
+    correct = choice == q["correct"]
+    reward = random.choices([1,2,3,4,5], weights=[50,30,12,6,2], k=1)[0] if correct else 0
+    with connect() as db:
+        db.execute("INSERT INTO mystery188_progress(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING", (user_id,))
+        state = db.execute("SELECT next_round,completed FROM mystery188_progress WHERE user_id=? FOR UPDATE", (user_id,)).fetchone()
+        if not state or state[1] or state[0] != round_id:
+            return
+        cur = db.execute("INSERT INTO mystery188_answers(user_id,round_id,choice_index,is_correct,reward) VALUES(?,?,?,?,?) ON CONFLICT(user_id,round_id) DO NOTHING", (user_id,round_id,choice,correct,reward))
+        if cur.rowcount != 1:
+            return
+        db.execute("UPDATE users SET points=points+? WHERE user_id=?", (reward,user_id))
+        next_round = round_id + 1
+        completed = next_round > 188
+        db.execute("UPDATE mystery188_progress SET next_round=?,completed=?,total_earned=total_earned+?,completed_at=CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE user_id=?", (next_round,completed,reward,completed,user_id))
+        total_earned = db.execute("SELECT total_earned FROM mystery188_progress WHERE user_id=?", (user_id,)).fetchone()[0]
+        balance = db.execute("SELECT points FROM users WHERE user_id=?", (user_id,)).fetchone()[0]
+    result = ("🎉 <b>CORRECT ANSWER!</b>\n" f"⭐ You earned <b>+{reward} MP</b>!" if correct else "❌ <b>INCORRECT ANSWER</b>\n" f"Correct answer: <b>{html.escape(q['options'][q['correct']])}</b>\nNo points awarded.")
+    result += f"\n\n📊 Round: <b>{round_id}/188</b>\n💰 Challenge earnings: <b>{total_earned} MP</b>\n⭐ Wallet balance: <b>{balance} MP</b>"
+    if completed:
+        result += "\n\n🏆 <b>CHALLENGE COMPLETED!</b> This one-time challenge cannot be replayed."
+        bot.send_message(chat_id,result,parse_mode="HTML",reply_markup=back_to_home_menu())
+    else:
+        kb=InlineKeyboardMarkup(row_width=1)
+        kb.add(InlineKeyboardButton("➡️ NEXT ROUND",callback_data="m188:continue"))
+        kb.add(InlineKeyboardButton("⬅️ MAIN MENU",callback_data="home"))
+        bot.send_message(chat_id,result,parse_mode="HTML",reply_markup=kb)
+
 def cash_value(points):
     return points / POINTS_PER_PESO
 
@@ -320,7 +578,7 @@ def wallet_text(user_id):
         f"💵 <b>Estimated Cash Value</b>\n<code>₱{cash_value(points):,.2f}</code>\n\n"
         "📌 <b>CONVERSION RATE</b>\n"
         "2 Mystery Points = ₱1\n"
-        f"🏦 Minimum withdrawal: {MIN_WITHDRAWAL:,} MP (₱{cash_value(MIN_WITHDRAWAL):,.2f})\n\n"
+        f"🏦 Minimum withdrawal: {get_min_withdrawal():,} MP (₱{cash_value(get_min_withdrawal()):,.2f})\n\n"
         "Keep playing and collecting points!"
     )
 
@@ -342,9 +600,10 @@ def profile_text(user_id, first_name="", username=""):
         f"⭐ Available Balance: <b>{points:,} MP</b>\n"
         f"💵 Estimated Cash Value: <b>₱{cash_value(points):,.2f}</b>\n"
         f"📌 Conversion Rate: 2 MP = ₱1\n"
-        f"🏦 Minimum Withdrawal: {MIN_WITHDRAWAL:,} MP (₱{cash_value(MIN_WITHDRAWAL):,.2f})\n\n"
+        f"🏦 Minimum Withdrawal: {get_min_withdrawal():,} MP (₱{cash_value(get_min_withdrawal()):,.2f})\n\n"
         "🎮 <b>GAME ACTIVITY</b>\n"
-        f"Questions Completed: <b>{games_completed}/15</b>\n\n"
+        f"Questions Completed: <b>{games_completed}/15</b>\n"
+        f"Mystery Challenge 188: <b>{'Unlocked' if challenge_unlocked(user_id) else 'Locked'}</b>\n\n"
         "👥 <b>REFERRAL OVERVIEW</b>\n"
         f"Total Referrals: <b>{total_referrals}</b>\n"
         f"⏳ Pending Referrals: <b>{pending_referrals}</b>\n"
@@ -678,6 +937,13 @@ def callbacks(call):
         if referral_rewarded:
             result += "\n\n🎉 Your inviter has now received their referral reward!"
         bot.send_message(chat_id, result, parse_mode="HTML", reply_markup=after_game_menu(game))
+    elif data == "m188:menu":
+        show_page(call, challenge_menu_text(uid), challenge_menu_keyboard(uid))
+    elif data == "m188:continue":
+        send_challenge_round(uid, chat_id)
+    elif data.startswith("m188:answer:"):
+        _, _, round_text, choice_text = data.split(":")
+        submit_challenge_answer(uid, chat_id, int(round_text), int(choice_text))
     elif data == "wallet":
         bot.send_message(chat_id, wallet_text(uid), parse_mode="HTML")
     elif data == "profile":
@@ -694,11 +960,11 @@ def callbacks(call):
             pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (uid,)).fetchone()
         if pending:
             bot.send_message(chat_id, "⏳ You already have a pending withdrawal.")
-        elif points < MIN_WITHDRAWAL:
-            bot.send_message(chat_id, f"🏦 WITHDRAWAL\n\nMinimum: 2,000 points (₱1,000)\nYour balance: {points:,} points\n\nYou need more points.")
+        elif points < get_min_withdrawal():
+            bot.send_message(chat_id, f"🏦 WITHDRAWAL\n\nMinimum: {get_min_withdrawal():,} points (₱{cash_value(get_min_withdrawal()):,.2f})\nYour balance: {points:,} points\n\nYou need more points.")
         else:
             pending_actions[uid] = {"step": "amount"}
-            bot.send_message(chat_id, f"🏦 WITHDRAWAL REQUEST\n\nAvailable balance: {points:,} points\nMinimum request: {MIN_WITHDRAWAL:,} points\n\nSend the amount of points you want to withdraw.\nSend /cancel to stop.")
+            bot.send_message(chat_id, f"🏦 WITHDRAWAL REQUEST\n\nAvailable balance: {points:,} points\nMinimum request: {get_min_withdrawal():,} points\n\nSend the amount of points you want to withdraw.\nSend /cancel to stop.")
     elif data == "daily":
         today = datetime.now(PH_TIMEZONE).date().isoformat()
         with connect() as db:
@@ -742,6 +1008,17 @@ def callbacks(call):
             "Send /cancel to stop.",
             parse_mode="HTML"
         )
+    elif data == "admin:set_withdrawal":
+        current_limit = get_min_withdrawal()
+        pending_actions[uid] = {"step":"set_withdrawal_limit"}
+        bot.send_message(chat_id, f"⚙️ <b>SET MINIMUM WITHDRAWAL</b>\nCurrent limit: <b>{current_limit:,} MP</b> (₱{cash_value(current_limit):,.2f})\n\nSend the new minimum amount in whole MP. Example: 3000\nSend /cancel to cancel.", parse_mode="HTML")
+    elif data == "admin:challenge_stats":
+        with connect() as db:
+            unlocked = db.execute("SELECT COUNT(*) FROM users u WHERE (SELECT COUNT(*) FROM users r WHERE r.referred_by=u.user_id AND r.referral_rewarded=1)>=10").fetchone()[0]
+            started = db.execute("SELECT COUNT(*) FROM mystery188_progress").fetchone()[0]
+            completed = db.execute("SELECT COUNT(*) FROM mystery188_progress WHERE completed=TRUE").fetchone()[0]
+            earned = db.execute("SELECT COALESCE(SUM(total_earned),0) FROM mystery188_progress").fetchone()[0]
+        bot.send_message(chat_id, f"🎮 <b>MYSTERY CHALLENGE 188 STATS</b>\nEligible normal users: {unlocked}\nStarted: {started}\nCompleted: {completed}\nTotal MP awarded: {earned:,}", parse_mode="HTML")
     elif data == "admin:stats":
         with connect() as db:
             users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
@@ -750,7 +1027,7 @@ def callbacks(call):
             approved = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Approved'").fetchone()[0]
         bot.send_message(chat_id, f"📊 STATISTICS\n\nUsers: {users}\nPoints in wallets: {total_points:,}\nPending withdrawals: {pending}\nApproved withdrawals: {approved}")
     elif data == "admin:help":
-        bot.send_message(chat_id, "ADMIN COMMANDS\n/admin — open panel\n/users — list users\n/user ID — view/manage user\n/addpoints ID AMOUNT\n/deductpoints ID AMOUNT\n/setpoints ID AMOUNT\n/ban ID [reason]\n/unban ID\n/deleteuser ID")
+        bot.send_message(chat_id, "ADMIN COMMANDS\n/admin — open panel\n/users — list users\n/user ID — view/manage user\n/addpoints ID AMOUNT\n/deductpoints ID AMOUNT\n/setpoints ID AMOUNT\n/ban ID [reason]\n/unban ID\n/deleteuser ID\nAdmin Panel → Withdrawal Limit / Challenge Stats")
     elif data.startswith("admin:add100:") or data.startswith("admin:deduct100:"):
         action, target = data.split(":")[1], int(data.split(":")[2])
         with connect() as db:
@@ -887,6 +1164,21 @@ def handle_pending_action(message):
         bot.reply_to(message, "Your account is restricted.")
         return
 
+    if state["step"] == "set_withdrawal_limit":
+        if not is_admin(uid):
+            pending_actions.pop(uid, None)
+            return
+        raw = message.text.strip().replace(",", "")
+        if not raw.isdigit() or int(raw) < 1 or int(raw) > 100000000:
+            bot.reply_to(message, "Enter a whole-number limit between 1 and 100,000,000 MP, or /cancel.")
+            return
+        new_limit = int(raw)
+        with connect() as db:
+            db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('min_withdrawal',?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value", (str(new_limit),))
+        pending_actions.pop(uid, None)
+        bot.reply_to(message, f"✅ Minimum withdrawal updated to {new_limit:,} MP (₱{cash_value(new_limit):,.2f}). MY PROFILE and new withdrawal requests will use this limit.")
+        return
+
     if state["step"] == "broadcast_message":
         if not is_admin(uid):
             pending_actions.pop(uid, None)
@@ -918,8 +1210,8 @@ def handle_pending_action(message):
             bot.reply_to(message, "Enter a whole-number amount of points, or /cancel.")
             return
         amount = int(raw)
-        if amount < MIN_WITHDRAWAL:
-            bot.reply_to(message, f"Minimum withdrawal is {MIN_WITHDRAWAL:,} points.")
+        if amount < get_min_withdrawal():
+            bot.reply_to(message, f"Minimum withdrawal is {get_min_withdrawal():,} points.")
             return
         with connect() as db:
             row = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()
