@@ -32,10 +32,25 @@ PH_TIMEZONE = timezone(timedelta(hours=8))  # Philippines time
 
 # ---------------- DATABASE (SUPABASE POSTGRESQL) ----------------
 
+# Reuse a small pool of PostgreSQL connections instead of opening a new
+# TCP/TLS connection for every database query.
+from psycopg_pool import ConnectionPool
+
+DB_POOL = ConnectionPool(
+    conninfo=DATABASE_URL,
+    min_size=1,
+    max_size=5,
+    kwargs={"sslmode": "require"},
+    open=True,
+)
+
+
 class DBConnection:
-    """Small compatibility wrapper for psycopg with SQLite-style ? placeholders."""
+    """Compatibility wrapper for pooled psycopg connections and ? placeholders."""
     def __init__(self):
-        self.conn = psycopg.connect(DATABASE_URL, sslmode="require")
+        self._pool_context = DB_POOL.connection()
+        self.conn = self._pool_context.__enter__()
+        self._released = False
 
     def execute(self, sql, params=()):
         return self.conn.execute(sql.replace("?", "%s"), params)
@@ -44,19 +59,17 @@ class DBConnection:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        try:
-            if exc_type is None:
-                self.conn.commit()
-            else:
-                self.conn.rollback()
-        finally:
-            self.conn.close()
+        if not self._released:
+            self._released = True
+            return self._pool_context.__exit__(exc_type, exc, tb)
 
     def rollback(self):
         self.conn.rollback()
 
     def close(self):
-        self.conn.close()
+        if not self._released:
+            self._released = True
+            self._pool_context.__exit__(None, None, None)
 
 
 def connect():
@@ -566,16 +579,21 @@ def deleteuser_command(message):
 
 @bot.callback_query_handler(func=lambda call: True)
 def callbacks(call):
+    # Stop Telegram's button spinner immediately; database work may take longer.
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
     uid = call.from_user.id
     chat_id = call.message.chat.id
     data = call.data
 
     if data.startswith("admin:") or data.startswith("wd:") or data.startswith("broadcast:"):
         if not is_admin(uid):
-            bot.answer_callback_query(call.id, "Admin only.")
+
             return
     elif is_banned(uid):
-        bot.answer_callback_query(call.id, "Your account is restricted.")
+
         return
 
     if data == "home":
@@ -602,14 +620,14 @@ def callbacks(call):
     elif data.startswith("answer:"):
         parts = data.split(":")
         if len(parts) != 4:
-            bot.answer_callback_query(call.id, "Invalid answer."); return
+            return
         game, qid, choice = parts[1], int(parts[2]), int(parts[3])
         current = active_questions.get(uid)
         if not current or current["game"] != game or current["question_id"] != qid:
-            bot.answer_callback_query(call.id, "This question is no longer active."); return
+            return
         q = next((item for item in QUESTIONS[game] if item["id"] == qid), None)
         if q is None:
-            bot.answer_callback_query(call.id, "Question not found."); return
+            return
         correct = choice == q["correct"]
         with connect() as db:
             cur = db.execute(
@@ -618,13 +636,13 @@ def callbacks(call):
             )
             if cur.rowcount != 1:
                 active_questions.pop(uid, None)
-                bot.answer_callback_query(call.id, "Already answered.")
+
                 return
             if correct:
                 db.execute("UPDATE users SET points=points+? WHERE user_id=?", (POINTS_PER_CORRECT, uid))
         active_questions.pop(uid, None)
         referral_rewarded = award_referral_if_qualified(uid)
-        bot.answer_callback_query(call.id, "Answer submitted.")
+
         done = len(completed_ids(uid, game))
         total = len(QUESTIONS[game])
         result = ("🎉 <b>WELL DONE! CORRECT ANSWER</b>\n\n⭐ <b>+50 Mystery Points</b> added to your wallet!" if correct
@@ -744,12 +762,12 @@ def callbacks(call):
                     bot.send_message(chat_id, f"User {target} deleted. Historical withdrawal records retained.")
     elif data == "broadcast:cancel":
         broadcast_drafts.pop(uid, None)
-        bot.answer_callback_query(call.id, "Broadcast cancelled.")
+
         bot.send_message(chat_id, "❌ Announcement cancelled.")
     elif data == "broadcast:confirm":
         draft = broadcast_drafts.pop(uid, None)
         if not draft:
-            bot.answer_callback_query(call.id, "No announcement is waiting.")
+
             return
         with connect() as db:
             recipients = [row[0] for row in db.execute(
@@ -764,7 +782,7 @@ def callbacks(call):
                 sent += 1
             except Exception:
                 failed += 1
-        bot.answer_callback_query(call.id, "Broadcast finished.")
+
         try:
             bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
         except Exception:
@@ -783,7 +801,7 @@ def callbacks(call):
         with connect() as db:
             row = db.execute("SELECT user_id,points,status FROM withdrawals WHERE id=?", (wid,)).fetchone()
             if not row or row[2] != "Pending":
-                bot.answer_callback_query(call.id, "Already processed or not found.")
+
                 return
             target, points, _ = row
             if action == "approve":
@@ -792,9 +810,9 @@ def callbacks(call):
                 db.execute("UPDATE withdrawals SET status='Rejected', processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'", (wid,))
                 db.execute("UPDATE users SET points=points+? WHERE user_id=?", (points, target))
             else:
-                bot.answer_callback_query(call.id, "Invalid action.")
+
                 return
-        bot.answer_callback_query(call.id, "Withdrawal updated.")
+
         try:
             bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
         except Exception:
@@ -827,11 +845,6 @@ def callbacks(call):
                 )
         except Exception:
             pass
-
-    try:
-        bot.answer_callback_query(call.id)
-    except Exception:
-        pass
 
 # ---------------- TEXT CONVERSATION STEPS ----------------
 
