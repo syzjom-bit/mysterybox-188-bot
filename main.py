@@ -46,6 +46,11 @@ def setup():
         user_cols = {row[1] for row in db.execute("PRAGMA table_info(users)")}
         if "daily_claim_date" not in user_cols:
             db.execute("ALTER TABLE users ADD COLUMN daily_claim_date TEXT")
+        # Legacy referrals were paid immediately by the previous version.
+        # Mark them as paid to prevent duplicate rewards after this upgrade.
+        if "referral_rewarded" not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE users SET referral_rewarded=1 WHERE referred_by IS NOT NULL")
         db.execute("""
             CREATE TABLE IF NOT EXISTS withdrawals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,7 +143,8 @@ def main_menu():
         InlineKeyboardButton("🎮 PLAY GAMES", callback_data="games"),
         InlineKeyboardButton("🎁 DAILY BONUS", callback_data="daily"),
         InlineKeyboardButton("💰 MY WALLET", callback_data="wallet"),
-        InlineKeyboardButton("👥 REFER FRIENDS", callback_data="refer"),
+        InlineKeyboardButton("👤 MY PROFILE", callback_data="profile"),
+        InlineKeyboardButton("👥 REFER & EARN", callback_data="refer"),
         InlineKeyboardButton("🏦 WITHDRAW", callback_data="withdraw"),
         InlineKeyboardButton("📢 PROMOTIONS", callback_data="promotions"),
         InlineKeyboardButton("🎧 SUPPORT", callback_data="support")
@@ -257,6 +263,87 @@ def wallet_text(user_id):
         "Keep playing and collecting points!"
     )
 
+def profile_text(user_id, first_name="", username=""):
+    ensure_user(user_id)
+    with connect() as db:
+        points = db.execute("SELECT points FROM users WHERE user_id=?", (user_id,)).fetchone()[0]
+        games_completed = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=?", (user_id,)).fetchone()[0]
+        total_referrals = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (user_id,)).fetchone()[0]
+        valid_referrals = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
+        pending_referrals = total_referrals - valid_referrals
+    display_name = html.escape(first_name or "Player")
+    display_username = f"@{html.escape(username)}" if username else "Not set"
+    return (
+        "👤 <b>MY PROFILE</b>\\n━━━━━━━━━━━━━━━━━━\\n"
+        f"👋 <b>{display_name}</b>\\n🔖 Username: {display_username}\\n"
+        f"🆔 Telegram ID: <code>{user_id}</code>\\n\\n"
+        "💰 <b>WALLET OVERVIEW</b>\\n"
+        f"⭐ Balance: <b>{points:,} MP</b>\\n💵 Cash Value: <b>₱{cash_value(points):,.2f}</b>\\n\\n"
+        "🎮 <b>GAME ACTIVITY</b>\\n"
+        f"Questions Completed: <b>{games_completed}/15</b>\\n\\n"
+        "👥 <b>REFERRAL OVERVIEW</b>\\n"
+        f"Total Referrals: <b>{total_referrals}</b>\\n"
+        f"⏳ Pending Referrals: <b>{pending_referrals}</b>\\n"
+        f"✅ Valid Referrals: <b>{valid_referrals}</b>\\n"
+        f"🎁 Referral Earnings: <b>{valid_referrals * REFERRAL_REWARD:,} MP</b>"
+    )
+
+
+def referral_text(user_id):
+    username = bot.get_me().username
+    link = f"https://t.me/{username}?start={user_id}"
+    return (
+        "👥 <b>REFER & EARN</b>\\n━━━━━━━━━━━━━━━━━━\\n"
+        "Invite your friends to MysteryBox 188 and earn rewards!\\n\\n"
+        f"🎁 <b>REWARD: +{REFERRAL_REWARD} MYSTERY POINTS</b>\\n"
+        "<b>How to receive your reward:</b>\\n"
+        "1. Share your personal referral link with a new friend.\\n"
+        "2. Your friend must start the bot using your link.\\n"
+        "3. Your friend must complete all 15 questions: 10 Mystery Picture and 5 Emoji Decode.\\n"
+        "4. Once all 15 are completed, your reward will be credited automatically.\\n\\n"
+        "✅ Wrong answers still count. Your friend only needs to answer and complete every question.\\n"
+        "⏳ The reward stays pending until all 15 questions are completed.\\n\\n"
+        "🔗 <b>YOUR PERSONAL REFERRAL LINK</b>\\n"
+        f'<a href="{html.escape(link, quote=True)}">Tap here to open your referral link</a>\\n\\n'
+        "Share your link and start earning!"
+    )
+
+
+def award_referral_if_qualified(invited_user_id):
+    """Credit inviter exactly once after all 15 unique questions are completed."""
+    inviter_id = None
+    with connect() as db:
+        completed = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=?", (invited_user_id,)).fetchone()[0]
+        if completed < sum(len(items) for items in QUESTIONS.values()):
+            return False
+        row = db.execute("SELECT referred_by, referral_rewarded FROM users WHERE user_id=?", (invited_user_id,)).fetchone()
+        if not row or not row[0] or row[1]:
+            return False
+        inviter_id = row[0]
+        cur = db.execute(
+            "UPDATE users SET referral_rewarded=1 WHERE user_id=? AND referral_rewarded=0 AND referred_by=?",
+            (invited_user_id, inviter_id)
+        )
+        if cur.rowcount != 1:
+            return False
+        db.execute("UPDATE users SET points=points+? WHERE user_id=?", (REFERRAL_REWARD, inviter_id))
+        balance_row = db.execute("SELECT points FROM users WHERE user_id=?", (inviter_id,)).fetchone()
+        balance = balance_row[0] if balance_row else 0
+    try:
+        bot.send_message(
+            inviter_id,
+            "🎉 <b>REFERRAL REWARD RECEIVED!</b>\\n━━━━━━━━━━━━━━━━━━\\n"
+            "Your invited friend has successfully completed all 15 game questions.\\n\\n"
+            f"⭐ You received <b>+{REFERRAL_REWARD} Mystery Points</b>!\\n"
+            f"💰 New wallet balance: <b>{balance:,} MP</b>\\n\\n"
+            "Thank you for inviting friends to MysteryBox 188!",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+    return True
+
+
 # ---------------- USER COMMANDS ----------------
 
 @bot.message_handler(commands=["start"])
@@ -267,12 +354,15 @@ def start(message):
     with connect() as db:
         existing = db.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone()
         if existing is None:
-            db.execute("INSERT INTO users(user_id, points, referred_by) VALUES(?,0,NULL)", (uid,))
+            valid_referrer = None
             if referrer and referrer != uid:
                 inviter = db.execute("SELECT 1 FROM users WHERE user_id=?", (referrer,)).fetchone()
                 if inviter:
-                    db.execute("UPDATE users SET referred_by=? WHERE user_id=?", (referrer, uid))
-                    db.execute("UPDATE users SET points=points+? WHERE user_id=?", (REFERRAL_REWARD, referrer))
+                    valid_referrer = referrer
+            db.execute(
+                "INSERT INTO users(user_id, points, referred_by, referral_rewarded) VALUES(?,0,?,0)",
+                (uid, valid_referrer)
+            )
     if is_banned(uid):
         bot.send_message(message.chat.id, "⛔ Your account is restricted. Please contact support.")
         return
@@ -466,6 +556,7 @@ def callbacks(call):
             if correct:
                 db.execute("UPDATE users SET points=points+? WHERE user_id=?", (POINTS_PER_CORRECT, uid))
         active_questions.pop(uid, None)
+        referral_rewarded = award_referral_if_qualified(uid)
         bot.answer_callback_query(call.id, "Answer submitted.")
         done = len(completed_ids(uid, game))
         total = len(QUESTIONS[game])
@@ -475,14 +566,19 @@ def callbacks(call):
         result += f"\n\n📊 <b>GAME PROGRESS</b>\n{done}/{total} questions completed\n⭐ Wallet balance: {balance:,} MP"
         if done == total:
             result += "\n\n🏆 <b>GAME COMPLETED!</b>\nYou have answered all available questions in this game."
+        if referral_rewarded:
+            result += "\n\n🎉 Your inviter has now received their referral reward!"
         bot.send_message(chat_id, result, parse_mode="HTML", reply_markup=after_game_menu(game))
     elif data == "wallet":
-        points = get_user(uid)
         bot.send_message(chat_id, wallet_text(uid), parse_mode="HTML")
+    elif data == "profile":
+        bot.send_message(
+            chat_id,
+            profile_text(uid, call.from_user.first_name, call.from_user.username),
+            parse_mode="HTML"
+        )
     elif data == "refer":
-        username = bot.get_me().username
-        link = f"https://t.me/{username}?start={uid}"
-        bot.send_message(chat_id, f"👥 REFER & EARN\n\nInvite friends using your referral link:\n\n{link}\n\n🎉 Earn 100 Mystery Points for every new friend who joins using your link!")
+        bot.send_message(chat_id, referral_text(uid), parse_mode="HTML", disable_web_page_preview=True)
     elif data == "withdraw":
         points = get_user(uid)
         with connect() as db:
