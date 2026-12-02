@@ -5,27 +5,29 @@ import random
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
+# MysteryBox 188
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DB = os.getenv("DB_PATH", "mysterybox.db")
 
 if not TOKEN:
     raise ValueError("Missing BOT_TOKEN environment variable")
+if ADMIN_ID == 0:
+    raise ValueError("Missing or invalid ADMIN_ID environment variable")
 
 bot = telebot.TeleBot(TOKEN)
-DB = "mysterybox.db"
 
 POINTS_PER_CORRECT = 50
 POINTS_PER_PESO = 2
 MIN_WITHDRAWAL = 2000
 REFERRAL_REWARD = 100
 
-# --------------------------------------------------
-# DATABASE
-# --------------------------------------------------
+# ---------------- DATABASE ----------------
 
 def connect():
-    return sqlite3.connect(DB)
-
+    db = sqlite3.connect(DB, timeout=30)
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
 
 def setup():
     with connect() as db:
@@ -36,7 +38,6 @@ def setup():
                 referred_by INTEGER DEFAULT NULL
             )
         """)
-
         db.execute("""
             CREATE TABLE IF NOT EXISTS withdrawals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,7 +46,6 @@ def setup():
                 status TEXT DEFAULT 'Pending'
             )
         """)
-
         db.execute("""
             CREATE TABLE IF NOT EXISTS completed_questions (
                 user_id INTEGER,
@@ -54,167 +54,77 @@ def setup():
                 PRIMARY KEY (user_id, game, question_id)
             )
         """)
-
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS banned_users (
+                user_id INTEGER PRIMARY KEY,
+                reason TEXT DEFAULT ''
+            )
+        """)
+        # Add new columns without deleting existing withdrawal records.
+        cols = {row[1] for row in db.execute("PRAGMA table_info(withdrawals)")}
+        if "payout_details" not in cols:
+            db.execute("ALTER TABLE withdrawals ADD COLUMN payout_details TEXT DEFAULT ''")
+        if "created_at" not in cols:
+            db.execute("ALTER TABLE withdrawals ADD COLUMN created_at TEXT")
+        if "processed_at" not in cols:
+            db.execute("ALTER TABLE withdrawals ADD COLUMN processed_at TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_user_status ON withdrawals(user_id, status)")
 
 setup()
 
-
 def get_user(user_id):
     with connect() as db:
-        db.execute(
-            "INSERT OR IGNORE INTO users(user_id) VALUES(?)",
-            (user_id,)
-        )
-        return db.execute(
-            "SELECT points FROM users WHERE user_id=?",
-            (user_id,)
-        ).fetchone()[0]
-
+        db.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (user_id,))
+        row = db.execute("SELECT points FROM users WHERE user_id=?", (user_id,)).fetchone()
+        return row[0] if row else 0
 
 def add_points(user_id, amount):
     with connect() as db:
-        db.execute(
-            "UPDATE users SET points=points+? WHERE user_id=?",
-            (amount, user_id)
-        )
+        db.execute("UPDATE users SET points=points+? WHERE user_id=?", (amount, user_id))
 
+def is_admin(user_id):
+    return user_id == ADMIN_ID
 
-def get_completed(user_id, game):
+def is_banned(user_id):
     with connect() as db:
-        rows = db.execute(
-            """
-            SELECT question_id FROM completed_questions
-            WHERE user_id=? AND game=?
-            """,
-            (user_id, game)
-        ).fetchall()
+        return db.execute("SELECT 1 FROM banned_users WHERE user_id=?", (user_id,)).fetchone() is not None
 
-    return {row[0] for row in rows}
+def ensure_user(user_id):
+    with connect() as db:
+        db.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (user_id,))
 
-
-# --------------------------------------------------
-# QUESTIONS
-# --------------------------------------------------
+# ---------------- QUESTIONS ----------------
 
 QUESTIONS = {
     "picture": [
-        {
-            "id": 1,
-            "question": "What item is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Watch", "Phone", "Ring", "Wallet"],
-            "correct": 0
-        },
-        {
-            "id": 2,
-            "question": "What object is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Speaker", "Headphones", "Camera", "Watch"],
-            "correct": 1
-        },
-        {
-            "id": 3,
-            "question": "What item is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1496181133206-80ce9b88a853?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Tablet", "Television", "Laptop", "Keyboard"],
-            "correct": 2
-        },
-        {
-            "id": 4,
-            "question": "What vehicle is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1485965120184-e220f721d03e?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Motorcycle", "Car", "Scooter", "Bicycle"],
-            "correct": 3
-        },
-        {
-            "id": 5,
-            "question": "What item is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1542291026-7eec264c27ff?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Shoes", "Bag", "Hat", "Jacket"],
-            "correct": 0
-        },
-        {
-            "id": 6,
-            "question": "What object is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1516035069371-29a1b244cc32?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Phone", "Camera", "Laptop", "Speaker"],
-            "correct": 1
-        },
-        {
-            "id": 7,
-            "question": "What drink is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Juice", "Milk", "Coffee", "Tea"],
-            "correct": 2
-        },
-        {
-            "id": 8,
-            "question": "What item is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1553062407-98eeb64c6a62?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Wallet", "Suitcase", "Shoes", "Backpack"],
-            "correct": 3
-        },
-        {
-            "id": 9,
-            "question": "What item is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1511499767150-a48a237f0083?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Sunglasses", "Watch", "Ring", "Necklace"],
-            "correct": 0
-        },
-        {
-            "id": 10,
-            "question": "What object is shown in the picture?",
-            "photo": "https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?auto=format&fit=crop&w=1000&q=85",
-            "options": ["Television", "Camera", "Radio", "Phone"],
-            "correct": 1
-        }
+        {"id":1,"question":"What item is shown in the picture?","photo":"https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=1000&q=85","options":["Watch","Phone","Ring","Wallet"],"correct":0},
+        {"id":2,"question":"What object is shown in the picture?","photo":"https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=1000&q=85","options":["Speaker","Headphones","Camera","Watch"],"correct":1},
+        {"id":3,"question":"What item is shown in the picture?","photo":"https://images.unsplash.com/photo-1496181133206-80ce9b88a853?auto=format&fit=crop&w=1000&q=85","options":["Tablet","Television","Laptop","Keyboard"],"correct":2},
+        {"id":4,"question":"What vehicle is shown in the picture?","photo":"https://images.unsplash.com/photo-1485965120184-e220f721d03e?auto=format&fit=crop&w=1000&q=85","options":["Motorcycle","Car","Scooter","Bicycle"],"correct":3},
+        {"id":5,"question":"What item is shown in the picture?","photo":"https://images.unsplash.com/photo-1542291026-7eec264c27ff?auto=format&fit=crop&w=1000&q=85","options":["Shoes","Bag","Hat","Jacket"],"correct":0},
+        {"id":6,"question":"What object is shown in the picture?","photo":"https://images.unsplash.com/photo-1516035069371-29a1b244cc32?auto=format&fit=crop&w=1000&q=85","options":["Phone","Camera","Laptop","Speaker"],"correct":1},
+        {"id":7,"question":"What drink is shown in the picture?","photo":"https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1000&q=85","options":["Juice","Milk","Coffee","Tea"],"correct":2},
+        {"id":8,"question":"What item is shown in the picture?","photo":"https://images.unsplash.com/photo-1553062407-98eeb64c6a62?auto=format&fit=crop&w=1000&q=85","options":["Wallet","Suitcase","Shoes","Backpack"],"correct":3},
+        {"id":9,"question":"What item is shown in the picture?","photo":"https://images.unsplash.com/photo-1511499767150-a48a237f0083?auto=format&fit=crop&w=1000&q=85","options":["Sunglasses","Watch","Ring","Necklace"],"correct":0},
+        {"id":10,"question":"What object is shown in the picture?","photo":"https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?auto=format&fit=crop&w=1000&q=85","options":["Television","Camera","Radio","Phone"],"correct":1}
     ],
-
     "emoji": [
-        {
-            "id": 1,
-            "question": "🍎 + 📱\n\nWhat brand does this represent?",
-            "options": ["Samsung", "Nokia", "Apple", "Huawei"],
-            "correct": 2
-        },
-        {
-            "id": 2,
-            "question": "🐱 + 🐟\n\nWhat animal is this?",
-            "options": ["Dog", "Cat", "Bird", "Rabbit"],
-            "correct": 1
-        },
-        {
-            "id": 3,
-            "question": "🌧️ + ☂️\n\nWhat do you use during rain?",
-            "options": ["Sunglasses", "Hat", "Umbrella", "Shoes"],
-            "correct": 2
-        },
-        {
-            "id": 4,
-            "question": "❄️ + 🧊\n\nWhat is the weather condition?",
-            "options": ["Summer", "Winter", "Spring", "Autumn"],
-            "correct": 1
-        },
-        {
-            "id": 5,
-            "question": "🍔 + 🍟\n\nWhat type of food is this?",
-            "options": ["Fast Food", "Seafood", "Dessert", "Breakfast"],
-            "correct": 0
-        }
+        {"id":1,"question":"🍎 + 📱\n\nWhat brand does this represent?","options":["Samsung","Nokia","Apple","Huawei"],"correct":2},
+        {"id":2,"question":"🐱 + 🐟\n\nWhat animal is this?","options":["Dog","Cat","Bird","Rabbit"],"correct":1},
+        {"id":3,"question":"🌧️ + ☂️\n\nWhat do you use during rain?","options":["Sunglasses","Hat","Umbrella","Shoes"],"correct":2},
+        {"id":4,"question":"❄️ + 🧊\n\nWhat is the weather condition?","options":["Summer","Winter","Spring","Autumn"],"correct":1},
+        {"id":5,"question":"🍔 + 🍟\n\nWhat type of food is this?","options":["Fast Food","Seafood","Dessert","Breakfast"],"correct":0}
     ]
 }
 
-
 active_questions = {}
+pending_actions = {}  # in-memory conversation steps; pending withdrawals themselves are in SQLite
 
-
-# --------------------------------------------------
-# MENUS
-# --------------------------------------------------
+# ---------------- MENUS ----------------
 
 def main_menu():
     kb = InlineKeyboardMarkup(row_width=2)
-
     kb.add(
         InlineKeyboardButton("🎁 MYSTERY GAMES", callback_data="games"),
         InlineKeyboardButton("👥 REFER & EARN", callback_data="refer"),
@@ -223,570 +133,519 @@ def main_menu():
         InlineKeyboardButton("📢 PROMOTIONS", callback_data="promotions"),
         InlineKeyboardButton("🎧 SUPPORT", callback_data="support")
     )
-
     return kb
-
 
 def game_menu():
     kb = InlineKeyboardMarkup(row_width=2)
-
     kb.add(
         InlineKeyboardButton("🖼️ Mystery Picture", callback_data="picture"),
-        InlineKeyboardButton("😀 Emoji Decode", callback_data="emoji")
-    )
-
-    kb.add(
+        InlineKeyboardButton("😀 Emoji Decode", callback_data="emoji"),
         InlineKeyboardButton("⬅️ Main Menu", callback_data="home")
     )
-
     return kb
-
 
 def answer_menu(options, game, question_id):
     kb = InlineKeyboardMarkup(row_width=2)
-
     for i, option in enumerate(options):
-        kb.add(
-            InlineKeyboardButton(
-                option,
-                callback_data=f"answer:{game}:{question_id}:{i}"
-            )
-        )
-
+        kb.add(InlineKeyboardButton(option, callback_data=f"answer:{game}:{question_id}:{i}"))
     return kb
-
 
 def after_game_menu(game):
     kb = InlineKeyboardMarkup(row_width=1)
-
     kb.add(
-        InlineKeyboardButton(
-            "🔄 Play Again",
-            callback_data=f"play:{game}"
-        )
+        InlineKeyboardButton("🔄 Next Question", callback_data=f"play:{game}"),
+        InlineKeyboardButton("🎮 Other Games", callback_data="games"),
+        InlineKeyboardButton("⬅️ Main Menu", callback_data="home")
     )
-
-    kb.add(
-        InlineKeyboardButton(
-            "🎮 Other Games",
-            callback_data="games"
-        )
-    )
-
-    kb.add(
-        InlineKeyboardButton(
-            "⬅️ Main Menu",
-            callback_data="home"
-        )
-    )
-
     return kb
 
+def admin_menu():
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("👥 Users", callback_data="admin:users:0"),
+        InlineKeyboardButton("🏦 Withdrawals", callback_data="admin:withdrawals:0"),
+        InlineKeyboardButton("📊 Statistics", callback_data="admin:stats"),
+        InlineKeyboardButton("📖 Admin Help", callback_data="admin:help")
+    )
+    return kb
 
-# --------------------------------------------------
-# START A RANDOM QUESTION
-# --------------------------------------------------
+def withdrawal_buttons(wid):
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("✅ Approve", callback_data=f"wd:approve:{wid}"),
+        InlineKeyboardButton("❌ Reject", callback_data=f"wd:reject:{wid}")
+    )
+    return kb
+
+def user_buttons(uid):
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("➕ Add 100", callback_data=f"admin:add100:{uid}"),
+        InlineKeyboardButton("➖ Deduct 100", callback_data=f"admin:deduct100:{uid}"),
+        InlineKeyboardButton("🚫 Ban", callback_data=f"admin:ban:{uid}"),
+        InlineKeyboardButton("✅ Unban", callback_data=f"admin:unban:{uid}"),
+        InlineKeyboardButton("🗑 Delete User", callback_data=f"admin:delete:{uid}")
+    )
+    return kb
+
+def completed_ids(user_id, game):
+    with connect() as db:
+        rows = db.execute(
+            "SELECT question_id FROM completed_questions WHERE user_id=? AND game=?",
+            (user_id, game)
+        ).fetchall()
+    return {row[0] for row in rows}
 
 def start_question(user_id, chat_id, game):
-
-    all_questions = QUESTIONS[game]
-    completed = get_completed(user_id, game)
-
-    remaining = [
-        q for q in all_questions
-        if q["id"] not in completed
-    ]
-
-    total = len(all_questions)
-    done = len(completed)
-
+    done = completed_ids(user_id, game)
+    remaining = [q for q in QUESTIONS[game] if q["id"] not in done]
+    total = len(QUESTIONS[game])
     if not remaining:
-
-        game_name = (
-            "Mystery Picture"
-            if game == "picture"
-            else "Emoji Decode"
-        )
-
-        bot.send_message(
-            chat_id,
-            "🏆 GAME COMPLETED!\n\n"
-            f"You have completed all {total} "
-            f"{game_name} questions.\n\n"
-            "No more questions are available "
-            "for this game.\n\n"
-            "Thank you for playing!",
-            reply_markup=game_menu()
-        )
-
+        bot.send_message(chat_id, f"🏆 GAME COMPLETED!\n\nYou have completed all {total} questions. No more questions are available for this game.", reply_markup=game_menu())
         return
-
-    question = random.choice(remaining)
-
-    active_questions[user_id] = {
-        "game": game,
-        "question_id": question["id"],
-        "correct": question["correct"]
-    }
-
-    progress = f"Question {done + 1}/{total}"
-
-    markup = answer_menu(
-        question["options"],
-        game,
-        question["id"]
-    )
-
+    q = random.choice(remaining)
+    active_questions[user_id] = {"game": game, "question_id": q["id"], "correct": q["correct"]}
+    progress = f"Question {len(done)+1}/{total}"
+    markup = answer_menu(q["options"], game, q["id"])
     if game == "picture":
-
-        bot.send_photo(
-            chat_id,
-            question["photo"],
-            caption=(
-                f"🖼️ MYSTERY PICTURE\n\n"
-                f"{progress}\n\n"
-                f"{question['question']}"
-            ),
-            reply_markup=markup
-        )
-
+        bot.send_photo(chat_id, q["photo"], caption=f"🖼️ MYSTERY PICTURE\n\n{progress}\n\n{q['question']}", reply_markup=markup)
     else:
+        bot.send_message(chat_id, f"😀 EMOJI DECODE\n\n{progress}\n\n{q['question']}", reply_markup=markup)
 
-        bot.send_message(
-            chat_id,
-            f"😀 EMOJI DECODE\n\n"
-            f"{progress}\n\n"
-            f"{question['question']}",
-            reply_markup=markup
-        )
-
-
-# --------------------------------------------------
-# START AND REFERRAL
-# --------------------------------------------------
+# ---------------- USER COMMANDS ----------------
 
 @bot.message_handler(commands=["start"])
 def start(message):
-
-    user_id = message.from_user.id
-    parts = message.text.split()
-
-    referrer = None
-
-    if len(parts) > 1 and parts[1].isdigit():
-        referrer = int(parts[1])
-
+    uid = message.from_user.id
+    args = message.text.split()
+    referrer = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
     with connect() as db:
-
-        existing = db.execute(
-            "SELECT 1 FROM users WHERE user_id=?",
-            (user_id,)
-        ).fetchone()
-
+        existing = db.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone()
         if existing is None:
+            db.execute("INSERT INTO users(user_id, points, referred_by) VALUES(?,0,NULL)", (uid,))
+            if referrer and referrer != uid:
+                inviter = db.execute("SELECT 1 FROM users WHERE user_id=?", (referrer,)).fetchone()
+                if inviter:
+                    db.execute("UPDATE users SET referred_by=? WHERE user_id=?", (referrer, uid))
+                    db.execute("UPDATE users SET points=points+? WHERE user_id=?", (REFERRAL_REWARD, referrer))
+    if is_banned(uid):
+        bot.send_message(message.chat.id, "⛔ Your account is restricted. Please contact support.")
+        return
+    bot.send_message(message.chat.id, "🎁 Welcome to MysteryBox 188!\n\nChoose an option below:", reply_markup=main_menu())
 
-            db.execute(
-                """
-                INSERT INTO users (user_id, points, referred_by)
-                VALUES (?, 0, NULL)
-                """,
-                (user_id,)
-            )
+@bot.message_handler(commands=["admin"])
+def admin_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    bot.send_message(message.chat.id, "🛡️ MYSTERYBOX 188 ADMIN PANEL", reply_markup=admin_menu())
 
-            if referrer is not None and referrer != user_id:
+@bot.message_handler(commands=["wallet"])
+def wallet_command(message):
+    uid = message.from_user.id
+    if is_banned(uid) and not is_admin(uid):
+        bot.reply_to(message, "⛔ Your account is restricted.")
+        return
+    points = get_user(uid)
+    bot.reply_to(message, f"💰 Balance: {points:,} Mystery Points\nCash value: ₱{points/POINTS_PER_PESO:,.2f}")
 
-                inviter_exists = db.execute(
-                    "SELECT 1 FROM users WHERE user_id=?",
-                    (referrer,)
-                ).fetchone()
+@bot.message_handler(commands=["cancel"])
+def cancel_command(message):
+    pending_actions.pop(message.from_user.id, None)
+    bot.reply_to(message, "Cancelled.")
 
-                if inviter_exists is not None:
+# ---------------- ADMIN TEXT COMMANDS ----------------
 
-                    db.execute(
-                        """
-                        UPDATE users
-                        SET referred_by=?
-                        WHERE user_id=?
-                        """,
-                        (referrer, user_id)
-                    )
+@bot.message_handler(commands=["users"])
+def users_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    send_users_page(message.chat.id, 0)
 
-                    db.execute(
-                        """
-                        UPDATE users
-                        SET points=points+?
-                        WHERE user_id=?
-                        """,
-                        (REFERRAL_REWARD, referrer)
-                    )
+def send_users_page(chat_id, page):
+    limit = 10
+    offset = page * limit
+    with connect() as db:
+        total = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        rows = db.execute("SELECT user_id, points FROM users ORDER BY user_id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+    text = f"👥 USERS — {total} total\n\n"
+    text += "\n".join(f"`{uid}` — {pts:,} points" for uid, pts in rows) if rows else "No users."
+    kb = InlineKeyboardMarkup(row_width=2)
+    if page > 0:
+        kb.add(InlineKeyboardButton("⬅️ Previous", callback_data=f"admin:users:{page-1}"))
+    if offset + limit < total:
+        kb.add(InlineKeyboardButton("Next ➡️", callback_data=f"admin:users:{page+1}"))
+    kb.add(InlineKeyboardButton("🛡 Admin Menu", callback_data="admin:home"))
+    bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=kb)
 
-    bot.send_message(
-        message.chat.id,
-        "🎁 Welcome to MysteryBox 188!\n\n"
-        "Choose an option below:",
-        reply_markup=main_menu()
-    )
+@bot.message_handler(commands=["user"])
+def user_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Usage: /user TELEGRAM_ID")
+        return
+    uid = int(parts[1])
+    with connect() as db:
+        row = db.execute("SELECT points, referred_by FROM users WHERE user_id=?", (uid,)).fetchone()
+        ban = db.execute("SELECT reason FROM banned_users WHERE user_id=?", (uid,)).fetchone()
+    if not row:
+        bot.reply_to(message, "User not found.")
+        return
+    bot.send_message(message.chat.id, f"👤 User: {uid}\n⭐ Balance: {row[0]:,}\n👥 Referred by: {row[1]}\n🚫 Banned: {'Yes' if ban else 'No'}", reply_markup=user_buttons(uid))
 
+def parse_admin_amount(message, command):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
+        bot.reply_to(message, f"Usage: /{command} USER_ID AMOUNT")
+        return
+    uid, amount = int(parts[1]), int(parts[2])
+    if amount <= 0:
+        bot.reply_to(message, "Amount must be greater than zero.")
+        return
+    with connect() as db:
+        exists = db.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone()
+        if not exists:
+            bot.reply_to(message, "User not found.")
+            return
+        if command == "addpoints":
+            db.execute("UPDATE users SET points=points+? WHERE user_id=?", (amount, uid))
+        elif command == "deductpoints":
+            db.execute("UPDATE users SET points=MAX(0,points-?) WHERE user_id=?", (amount, uid))
+        elif command == "setpoints":
+            db.execute("UPDATE users SET points=? WHERE user_id=?", (amount, uid))
+    bot.reply_to(message, f"✅ Balance updated for {uid}.")
 
-# --------------------------------------------------
-# CALLBACKS
-# --------------------------------------------------
+@bot.message_handler(commands=["addpoints"])
+def addpoints_command(message): parse_admin_amount(message, "addpoints")
+
+@bot.message_handler(commands=["deductpoints"])
+def deductpoints_command(message): parse_admin_amount(message, "deductpoints")
+
+@bot.message_handler(commands=["setpoints"])
+def setpoints_command(message): parse_admin_amount(message, "setpoints")
+
+@bot.message_handler(commands=["ban"])
+def ban_command(message):
+    if not is_admin(message.from_user.id): return
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Usage: /ban USER_ID [reason]"); return
+    uid = int(parts[1])
+    if uid == ADMIN_ID:
+        bot.reply_to(message, "You cannot ban the admin account."); return
+    reason = parts[2] if len(parts) == 3 else "Banned by admin"
+    with connect() as db:
+        db.execute("INSERT OR REPLACE INTO banned_users(user_id,reason) VALUES(?,?)", (uid, reason))
+    bot.reply_to(message, f"🚫 User {uid} banned.")
+
+@bot.message_handler(commands=["unban"])
+def unban_command(message):
+    if not is_admin(message.from_user.id): return
+    parts = message.text.split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Usage: /unban USER_ID"); return
+    with connect() as db:
+        db.execute("DELETE FROM banned_users WHERE user_id=?", (int(parts[1]),))
+    bot.reply_to(message, "✅ User unbanned.")
+
+@bot.message_handler(commands=["deleteuser"])
+def deleteuser_command(message):
+    if not is_admin(message.from_user.id): return
+    parts = message.text.split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Usage: /deleteuser USER_ID"); return
+    uid = int(parts[1])
+    if uid == ADMIN_ID:
+        bot.reply_to(message, "You cannot delete the admin account."); return
+    with connect() as db:
+        pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (uid,)).fetchone()
+        if pending:
+            bot.reply_to(message, "This user has a pending withdrawal. Process it before deleting the account."); return
+        db.execute("DELETE FROM completed_questions WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM banned_users WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
+    bot.reply_to(message, f"🗑 User {uid} deleted. Historical withdrawal records are retained.")
+
+# ---------------- WITHDRAWAL FLOW ----------------
 
 @bot.callback_query_handler(func=lambda call: True)
-def buttons(call):
-
-    user_id = call.from_user.id
+def callbacks(call):
+    uid = call.from_user.id
     chat_id = call.message.chat.id
     data = call.data
 
+    if data.startswith("admin:") or data.startswith("wd:"):
+        if not is_admin(uid):
+            bot.answer_callback_query(call.id, "Admin only.")
+            return
+    elif is_banned(uid):
+        bot.answer_callback_query(call.id, "Your account is restricted.")
+        return
+
     if data == "home":
-
-        bot.send_message(
-            chat_id,
-            "🏠 MAIN MENU",
-            reply_markup=main_menu()
-        )
-
+        bot.send_message(chat_id, "🏠 MAIN MENU", reply_markup=main_menu())
     elif data == "games":
-
-        bot.send_message(
-            chat_id,
-            "🎮 MYSTERY GAMES\n\n"
-            "Choose your game!",
-            reply_markup=game_menu()
-        )
-
+        bot.send_message(chat_id, "🎮 MYSTERY GAMES", reply_markup=game_menu())
     elif data in ("picture", "emoji"):
-
-        active_questions.pop(user_id, None)
-        start_question(user_id, chat_id, data)
-
+        active_questions.pop(uid, None)
+        start_question(uid, chat_id, data)
     elif data.startswith("play:"):
-
         game = data.split(":")[1]
-
-        if game not in QUESTIONS:
-            bot.answer_callback_query(
-                call.id,
-                "Invalid game."
-            )
-            return
-
-        active_questions.pop(user_id, None)
-        start_question(user_id, chat_id, game)
-
+        if game in QUESTIONS:
+            active_questions.pop(uid, None)
+            start_question(uid, chat_id, game)
     elif data.startswith("answer:"):
-
         parts = data.split(":")
-
         if len(parts) != 4:
-            bot.answer_callback_query(call.id, "Invalid answer.")
-            return
-
-        game = parts[1]
-        question_id = int(parts[2])
-        choice = int(parts[3])
-
-        current = active_questions.get(user_id)
-
-        if (
-            not current
-            or current["game"] != game
-            or current["question_id"] != question_id
-        ):
-
-            bot.answer_callback_query(
-                call.id,
-                "This question is no longer active."
-            )
-            return
-
-        question = next(
-            (
-                q for q in QUESTIONS[game]
-                if q["id"] == question_id
-            ),
-            None
-        )
-
-        if question is None:
-            bot.answer_callback_query(call.id, "Question not found.")
-            return
-
-        # Mark question as completed only once.
+            bot.answer_callback_query(call.id, "Invalid answer."); return
+        game, qid, choice = parts[1], int(parts[2]), int(parts[3])
+        current = active_questions.get(uid)
+        if not current or current["game"] != game or current["question_id"] != qid:
+            bot.answer_callback_query(call.id, "This question is no longer active."); return
+        q = next((item for item in QUESTIONS[game] if item["id"] == qid), None)
+        if q is None:
+            bot.answer_callback_query(call.id, "Question not found."); return
+        correct = choice == q["correct"]
         with connect() as db:
-
-            result = db.execute(
-                """
-                INSERT OR IGNORE INTO completed_questions
-                (user_id, game, question_id)
-                VALUES (?, ?, ?)
-                """,
-                (user_id, game, question_id)
+            cur = db.execute(
+                "INSERT OR IGNORE INTO completed_questions(user_id,game,question_id) VALUES(?,?,?)",
+                (uid, game, qid)
             )
-
-            if result.rowcount != 1:
-
-                active_questions.pop(user_id, None)
-
-                bot.answer_callback_query(
-                    call.id,
-                    "You already answered this question."
-                )
+            if cur.rowcount != 1:
+                active_questions.pop(uid, None)
+                bot.answer_callback_query(call.id, "Already answered.")
                 return
-
-            correct = choice == question["correct"]
-
             if correct:
-
-                db.execute(
-                    """
-                    UPDATE users
-                    SET points=points+?
-                    WHERE user_id=?
-                    """,
-                    (POINTS_PER_CORRECT, user_id)
-                )
-
-        active_questions.pop(user_id, None)
-
-        bot.answer_callback_query(
-            call.id,
-            "Answer submitted!"
-        )
-
-        completed = get_completed(user_id, game)
+                db.execute("UPDATE users SET points=points+? WHERE user_id=?", (POINTS_PER_CORRECT, uid))
+        active_questions.pop(uid, None)
+        bot.answer_callback_query(call.id, "Answer submitted.")
+        done = len(completed_ids(uid, game))
         total = len(QUESTIONS[game])
-
-        if correct:
-
-            result_text = (
-                "🎉 CORRECT ANSWER!\n\n"
-                f"+{POINTS_PER_CORRECT} Mystery Points earned!"
-            )
-
-        else:
-
-            correct_answer = question["options"][question["correct"]]
-
-            result_text = (
-                "❌ INCORRECT ANSWER!\n\n"
-                f"The correct answer was: {correct_answer}\n\n"
-                "No points earned."
-            )
-
-        if len(completed) == total:
-
-            result_text += (
-                f"\n\n🏆 GAME COMPLETED!\n"
-                f"You have finished all {total} questions.\n"
-                "No more questions are available for this game."
-            )
-
-        else:
-
-            result_text += (
-                f"\n\n📊 Progress: {len(completed)}/{total}\n"
-                "You can continue with a new question!"
-            )
-
-        bot.send_message(
-            chat_id,
-            result_text,
-            reply_markup=after_game_menu(game)
-        )
-
+        result = ("🎉 CORRECT!\n\n+50 Mystery Points earned!" if correct
+                  else f"❌ INCORRECT!\n\nCorrect answer: {q['options'][q['correct']]}\nNo points earned.")
+        result += f"\n\n📊 Progress: {done}/{total}"
+        if done == total:
+            result += "\n\n🏆 GAME COMPLETED! No more questions are available."
+        bot.send_message(chat_id, result, reply_markup=after_game_menu(game))
     elif data == "wallet":
-
-        points = get_user(user_id)
-        pesos = points / POINTS_PER_PESO
-
-        bot.send_message(
-            chat_id,
-            "💰 MY WALLET\n\n"
-            f"⭐ Mystery Points: {points:,}\n"
-            f"💵 Cash Value: ₱{pesos:,.2f}\n\n"
-            "Conversion: 2 Mystery Points = ₱1"
-        )
-
+        points = get_user(uid)
+        bot.send_message(chat_id, f"💰 MY WALLET\n\n⭐ Mystery Points: {points:,}\n💵 Cash Value: ₱{points/POINTS_PER_PESO:,.2f}\n\nConversion: 2 Mystery Points = ₱1")
     elif data == "refer":
-
         username = bot.get_me().username
-        link = f"https://t.me/{username}?start={user_id}"
-
-        bot.send_message(
-            chat_id,
-            "👥 REFER & EARN\n\n"
-            "Invite friends using your referral link:\n\n"
-            f"{link}\n\n"
-            f"🎉 Earn {REFERRAL_REWARD} Mystery Points "
-            "for every new friend who joins using your link!"
-        )
-
+        link = f"https://t.me/{username}?start={uid}"
+        bot.send_message(chat_id, f"👥 REFER & EARN\n\nInvite friends using your referral link:\n\n{link}\n\n🎉 Earn 100 Mystery Points for every new friend who joins using your link!")
     elif data == "withdraw":
-
-        points = get_user(user_id)
-
-        if points < MIN_WITHDRAWAL:
-
-            bot.send_message(
-                chat_id,
-                "🏦 WITHDRAWAL\n\n"
-                f"Minimum: {MIN_WITHDRAWAL:,} Mystery Points (₱1,000)\n"
-                f"Your balance: {points:,} points\n\n"
-                "You need more points to request a withdrawal."
-            )
-
+        points = get_user(uid)
+        with connect() as db:
+            pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (uid,)).fetchone()
+        if pending:
+            bot.send_message(chat_id, "⏳ You already have a pending withdrawal.")
+        elif points < MIN_WITHDRAWAL:
+            bot.send_message(chat_id, f"🏦 WITHDRAWAL\n\nMinimum: 2,000 points (₱1,000)\nYour balance: {points:,} points\n\nYou need more points.")
         else:
-
-            bot.send_message(
-                chat_id,
-                "🏦 You meet the minimum withdrawal requirement.\n\n"
-                "Withdrawal requests are not yet enabled. "
-                "Please wait for the official launch."
-            )
-
+            pending_actions[uid] = {"step": "amount"}
+            bot.send_message(chat_id, f"🏦 WITHDRAWAL REQUEST\n\nAvailable balance: {points:,} points\nMinimum request: {MIN_WITHDRAWAL:,} points\n\nSend the amount of points you want to withdraw.\nSend /cancel to stop.")
     elif data == "promotions":
-
-        bot.send_message(
-            chat_id,
-            "📢 No promotions available yet."
-        )
-
+        bot.send_message(chat_id, "📢 No promotions available yet.")
     elif data == "support":
+        bot.send_message(chat_id, "🎧 For support, please contact the administrator.")
 
-        bot.send_message(
-            chat_id,
-            "🎧 For support, please contact the administrator."
-        )
+    # Admin panel navigation
+    elif data == "admin:home":
+        bot.send_message(chat_id, "🛡 MYSTERYBOX 188 ADMIN PANEL", reply_markup=admin_menu())
+    elif data.startswith("admin:users:"):
+        page = int(data.split(":")[2])
+        send_users_page(chat_id, page)
+    elif data == "admin:withdrawals:0":
+        with connect() as db:
+            rows = db.execute("SELECT id,user_id,points,payout_details FROM withdrawals WHERE status='Pending' ORDER BY id LIMIT 10").fetchall()
+        if not rows:
+            bot.send_message(chat_id, "No pending withdrawals.")
+        for wid, user_id, pts, details in rows:
+            bot.send_message(chat_id, f"🏦 REQUEST #{wid}\nUser: {user_id}\nPoints: {pts:,}\nValue: ₱{pts/POINTS_PER_PESO:,.2f}\nPayout details: {details}", reply_markup=withdrawal_buttons(wid))
+    elif data == "admin:stats":
+        with connect() as db:
+            users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            total_points = db.execute("SELECT COALESCE(SUM(points),0) FROM users").fetchone()[0]
+            pending = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Pending'").fetchone()[0]
+            approved = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Approved'").fetchone()[0]
+        bot.send_message(chat_id, f"📊 STATISTICS\n\nUsers: {users}\nPoints in wallets: {total_points:,}\nPending withdrawals: {pending}\nApproved withdrawals: {approved}")
+    elif data == "admin:help":
+        bot.send_message(chat_id, "ADMIN COMMANDS\n/admin — open panel\n/users — list users\n/user ID — view/manage user\n/addpoints ID AMOUNT\n/deductpoints ID AMOUNT\n/setpoints ID AMOUNT\n/ban ID [reason]\n/unban ID\n/deleteuser ID")
+    elif data.startswith("admin:add100:") or data.startswith("admin:deduct100:"):
+        action, target = data.split(":")[1], int(data.split(":")[2])
+        with connect() as db:
+            exists = db.execute("SELECT 1 FROM users WHERE user_id=?", (target,)).fetchone()
+            if exists:
+                delta = 100 if action == "add100" else -100
+                db.execute("UPDATE users SET points=MAX(0,points+?) WHERE user_id=?", (delta, target))
+        bot.send_message(chat_id, "Balance updated." if exists else "User not found.")
+    elif data.startswith("admin:ban:") or data.startswith("admin:unban:"):
+        action, target = data.split(":")[1], int(data.split(":")[2])
+        if target == ADMIN_ID:
+            bot.send_message(chat_id, "You cannot ban the admin account.")
+        else:
+            with connect() as db:
+                if action == "ban":
+                    db.execute("INSERT OR REPLACE INTO banned_users(user_id,reason) VALUES(?,?)", (target, "Banned by admin"))
+                else:
+                    db.execute("DELETE FROM banned_users WHERE user_id=?", (target,))
+            bot.send_message(chat_id, f"User {target}: {action} complete.")
+    elif data.startswith("admin:delete:"):
+        target = int(data.split(":")[2])
+        if target == ADMIN_ID:
+            bot.send_message(chat_id, "You cannot delete the admin account.")
+        else:
+            with connect() as db:
+                pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (target,)).fetchone()
+                if pending:
+                    bot.send_message(chat_id, "Cannot delete: user has a pending withdrawal.")
+                else:
+                    db.execute("DELETE FROM completed_questions WHERE user_id=?", (target,))
+                    db.execute("DELETE FROM banned_users WHERE user_id=?", (target,))
+                    db.execute("DELETE FROM users WHERE user_id=?", (target,))
+                    bot.send_message(chat_id, f"User {target} deleted. Historical withdrawal records retained.")
+    elif data.startswith("wd:"):
+        _, action, wid_text = data.split(":")
+        wid = int(wid_text)
+        with connect() as db:
+            row = db.execute("SELECT user_id,points,status FROM withdrawals WHERE id=?", (wid,)).fetchone()
+            if not row or row[2] != "Pending":
+                bot.answer_callback_query(call.id, "Already processed or not found.")
+                return
+            target, points, _ = row
+            if action == "approve":
+                db.execute("UPDATE withdrawals SET status='Approved', processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'", (wid,))
+            elif action == "reject":
+                db.execute("UPDATE withdrawals SET status='Rejected', processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'", (wid,))
+                db.execute("UPDATE users SET points=points+? WHERE user_id=?", (points, target))
+            else:
+                bot.answer_callback_query(call.id, "Invalid action.")
+                return
+        bot.answer_callback_query(call.id, "Withdrawal updated.")
+        try:
+            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        try:
+            if action == "approve":
+                bot.send_message(target, f"✅ Withdrawal request #{wid} approved. Please coordinate actual payout with the administrator.")
+            else:
+                bot.send_message(target, f"❌ Withdrawal request #{wid} rejected. {points:,} points have been returned to your wallet.")
+        except Exception:
+            pass
 
-    bot.answer_callback_query(call.id)
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
 
+# ---------------- TEXT CONVERSATION STEPS ----------------
 
-# --------------------------------------------------
-# ADMIN REFERRAL TEST
-# --------------------------------------------------
+@bot.message_handler(func=lambda m: bool(m.from_user and m.from_user.id in pending_actions), content_types=["text"])
+def handle_pending_action(message):
+    uid = message.from_user.id
+    state = pending_actions.get(uid)
+    if not state:
+        return
+    if message.text.strip().lower() == "/cancel":
+        pending_actions.pop(uid, None)
+        bot.reply_to(message, "Withdrawal request cancelled.")
+        return
+    if is_banned(uid):
+        pending_actions.pop(uid, None)
+        bot.reply_to(message, "Your account is restricted.")
+        return
+
+    if state["step"] == "amount":
+        raw = message.text.strip().replace(",", "")
+        if not raw.isdigit():
+            bot.reply_to(message, "Enter a whole-number amount of points, or /cancel.")
+            return
+        amount = int(raw)
+        if amount < MIN_WITHDRAWAL:
+            bot.reply_to(message, f"Minimum withdrawal is {MIN_WITHDRAWAL:,} points.")
+            return
+        with connect() as db:
+            row = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()
+            pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (uid,)).fetchone()
+            if not row or row[0] < amount or pending:
+                pending_actions.pop(uid, None)
+                bot.reply_to(message, "Insufficient balance or an existing pending request. Please check your wallet.")
+                return
+        state["amount"] = amount
+        state["step"] = "details"
+        bot.reply_to(message, "Send your GCash name and number (or other payout details). Check carefully before sending.")
+        return
+
+    if state["step"] == "details":
+        details = message.text.strip()
+        if len(details) < 5 or len(details) > 300:
+            bot.reply_to(message, "Payout details must be 5–300 characters. Try again or /cancel.")
+            return
+        amount = state["amount"]
+        # Atomic reservation and request creation; prevents overspending/race conditions.
+        with connect() as db:
+            cur = db.execute(
+                "UPDATE users SET points=points-? WHERE user_id=? AND points>=?",
+                (amount, uid, amount)
+            )
+            if cur.rowcount != 1:
+                pending_actions.pop(uid, None)
+                bot.reply_to(message, "Your balance changed and is no longer sufficient. Please try again.")
+                return
+            pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (uid,)).fetchone()
+            if pending:
+                db.execute("UPDATE users SET points=points+? WHERE user_id=?", (amount, uid))
+                pending_actions.pop(uid, None)
+                bot.reply_to(message, "You already have a pending withdrawal.")
+                return
+            cur = db.execute(
+                "INSERT INTO withdrawals(user_id,points,status,payout_details,created_at) VALUES(?,?,'Pending',?,CURRENT_TIMESTAMP)",
+                (uid, amount, details)
+            )
+            wid = cur.lastrowid
+        pending_actions.pop(uid, None)
+        bot.reply_to(message, f"✅ Withdrawal request #{wid} submitted.\nReserved: {amount:,} points (₱{amount/POINTS_PER_PESO:,.2f}).\nYour points are reserved while pending. If rejected, they will be returned.")
+        try:
+            bot.send_message(ADMIN_ID, f"🏦 NEW WITHDRAWAL #{wid}\nUser ID: {uid}\nAmount: {amount:,} points\nValue: ₱{amount/POINTS_PER_PESO:,.2f}\nPayout details: {details}", reply_markup=withdrawal_buttons(wid))
+        except Exception:
+            bot.send_message(message.chat.id, "Your request is saved, but the admin notification could not be sent. Please contact support.")
+
+# ---------------- ADMIN TEST ----------------
 
 @bot.message_handler(commands=["testref"])
 def test_referral(message):
-
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message.from_user.id):
         return
-
     test_user_id = -999999999
-
     try:
-
         get_user(ADMIN_ID)
-
-        conn = sqlite3.connect(DB)
+        conn = sqlite3.connect(DB, timeout=30)
         cursor = conn.cursor()
-
         cursor.execute("BEGIN")
-
-        cursor.execute(
-            "SELECT points FROM users WHERE user_id=?",
-            (ADMIN_ID,)
-        )
-
-        inviter = cursor.fetchone()
-
-        if inviter is None:
-
-            conn.rollback()
-            conn.close()
-
-            bot.reply_to(
-                message,
-                "❌ Admin account not found in database."
-            )
-            return
-
-        before = inviter[0]
-
-        cursor.execute(
-            """
-            INSERT OR IGNORE INTO users
-            (user_id, points, referred_by)
-            VALUES (?, 0, NULL)
-            """,
-            (test_user_id,)
-        )
-
-        cursor.execute(
-            """
-            UPDATE users
-            SET referred_by=?
-            WHERE user_id=? AND referred_by IS NULL
-            """,
-            (ADMIN_ID, test_user_id)
-        )
-
-        first_attempt = cursor.rowcount
-
-        if first_attempt == 1:
-
-            cursor.execute(
-                """
-                UPDATE users
-                SET points=points+?
-                WHERE user_id=?
-                """,
-                (REFERRAL_REWARD, ADMIN_ID)
-            )
-
-        cursor.execute(
-            """
-            UPDATE users
-            SET referred_by=?
-            WHERE user_id=? AND referred_by IS NULL
-            """,
-            (ADMIN_ID, test_user_id)
-        )
-
-        second_attempt = cursor.rowcount
-
-        cursor.execute(
-            "SELECT points FROM users WHERE user_id=?",
-            (ADMIN_ID,)
-        )
-
+        cursor.execute("SELECT points FROM users WHERE user_id=?", (ADMIN_ID,))
+        before = cursor.fetchone()[0]
+        cursor.execute("INSERT OR IGNORE INTO users(user_id,points,referred_by) VALUES(?,0,NULL)", (test_user_id,))
+        cursor.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ADMIN_ID, test_user_id))
+        first = cursor.rowcount
+        if first == 1:
+            cursor.execute("UPDATE users SET points=points+? WHERE user_id=?", (REFERRAL_REWARD, ADMIN_ID))
+        cursor.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ADMIN_ID, test_user_id))
+        second = cursor.rowcount
+        cursor.execute("SELECT points FROM users WHERE user_id=?", (ADMIN_ID,))
         after = cursor.fetchone()[0]
-
         conn.rollback()
         conn.close()
-
-        if (
-            first_attempt == 1
-            and second_attempt == 0
-            and after - before == REFERRAL_REWARD
-        ):
-
-            bot.reply_to(
-                message,
-                "✅ REFERRAL TEST PASSED!\n\n"
-                f"✔ First referral: +{REFERRAL_REWARD} points\n"
-                "✔ Duplicate referral: blocked\n"
-                "✔ Wallet: unchanged\n"
-                "✔ Test data: rolled back\n\n"
-                "Your real balance was not changed."
-            )
-
+        if first == 1 and second == 0 and after-before == REFERRAL_REWARD:
+            bot.reply_to(message, "✅ REFERRAL TEST PASSED!\nFirst reward works; duplicate blocked; real wallet unchanged.")
         else:
-
-            bot.reply_to(
-                message,
-                "❌ REFERRAL TEST FAILED."
-            )
-
-    except Exception as e:
-
-        bot.reply_to(
-            message,
-            f"❌ TEST ERROR: {e}"
-        )
-
+            bot.reply_to(message, "❌ REFERRAL TEST FAILED.")
+    except Exception as exc:
+        bot.reply_to(message, f"❌ TEST ERROR: {exc}")
 
 print("MysteryBox 188 bot is running...")
-
 bot.infinity_polling()
