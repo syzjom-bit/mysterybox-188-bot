@@ -1,6 +1,7 @@
 
 import os
 import sqlite3
+import random
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -18,6 +19,9 @@ POINTS_PER_PESO = 2
 MIN_WITHDRAWAL = 2000
 REFERRAL_REWARD = 100
 
+# --------------------------------------------------
+# DATABASE
+# --------------------------------------------------
 
 def connect():
     return sqlite3.connect(DB)
@@ -42,6 +46,15 @@ def setup():
             )
         """)
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS completed_questions (
+                user_id INTEGER,
+                game TEXT,
+                question_id INTEGER,
+                PRIMARY KEY (user_id, game, question_id)
+            )
+        """)
+
 
 setup()
 
@@ -52,7 +65,6 @@ def get_user(user_id):
             "INSERT OR IGNORE INTO users(user_id) VALUES(?)",
             (user_id,)
         )
-
         return db.execute(
             "SELECT points FROM users WHERE user_id=?",
             (user_id,)
@@ -66,6 +78,139 @@ def add_points(user_id, amount):
             (amount, user_id)
         )
 
+
+def get_completed(user_id, game):
+    with connect() as db:
+        rows = db.execute(
+            """
+            SELECT question_id FROM completed_questions
+            WHERE user_id=? AND game=?
+            """,
+            (user_id, game)
+        ).fetchall()
+
+    return {row[0] for row in rows}
+
+
+# --------------------------------------------------
+# QUESTIONS
+# --------------------------------------------------
+
+QUESTIONS = {
+    "picture": [
+        {
+            "id": 1,
+            "question": "What item is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Watch", "Phone", "Ring", "Wallet"],
+            "correct": 0
+        },
+        {
+            "id": 2,
+            "question": "What object is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Speaker", "Headphones", "Camera", "Watch"],
+            "correct": 1
+        },
+        {
+            "id": 3,
+            "question": "What item is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1496181133206-80ce9b88a853?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Tablet", "Television", "Laptop", "Keyboard"],
+            "correct": 2
+        },
+        {
+            "id": 4,
+            "question": "What vehicle is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1485965120184-e220f721d03e?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Motorcycle", "Car", "Scooter", "Bicycle"],
+            "correct": 3
+        },
+        {
+            "id": 5,
+            "question": "What item is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1542291026-7eec264c27ff?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Shoes", "Bag", "Hat", "Jacket"],
+            "correct": 0
+        },
+        {
+            "id": 6,
+            "question": "What object is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1516035069371-29a1b244cc32?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Phone", "Camera", "Laptop", "Speaker"],
+            "correct": 1
+        },
+        {
+            "id": 7,
+            "question": "What drink is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Juice", "Milk", "Coffee", "Tea"],
+            "correct": 2
+        },
+        {
+            "id": 8,
+            "question": "What item is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1553062407-98eeb64c6a62?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Wallet", "Suitcase", "Shoes", "Backpack"],
+            "correct": 3
+        },
+        {
+            "id": 9,
+            "question": "What item is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1511499767150-a48a237f0083?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Sunglasses", "Watch", "Ring", "Necklace"],
+            "correct": 0
+        },
+        {
+            "id": 10,
+            "question": "What object is shown in the picture?",
+            "photo": "https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?auto=format&fit=crop&w=1000&q=85",
+            "options": ["Television", "Camera", "Radio", "Phone"],
+            "correct": 1
+        }
+    ],
+
+    "emoji": [
+        {
+            "id": 1,
+            "question": "🍎 + 📱\n\nWhat brand does this represent?",
+            "options": ["Samsung", "Nokia", "Apple", "Huawei"],
+            "correct": 2
+        },
+        {
+            "id": 2,
+            "question": "🐱 + 🐟\n\nWhat animal is this?",
+            "options": ["Dog", "Cat", "Bird", "Rabbit"],
+            "correct": 1
+        },
+        {
+            "id": 3,
+            "question": "🌧️ + ☂️\n\nWhat do you use during rain?",
+            "options": ["Sunglasses", "Hat", "Umbrella", "Shoes"],
+            "correct": 2
+        },
+        {
+            "id": 4,
+            "question": "❄️ + 🧊\n\nWhat is the weather condition?",
+            "options": ["Summer", "Winter", "Spring", "Autumn"],
+            "correct": 1
+        },
+        {
+            "id": 5,
+            "question": "🍔 + 🍟\n\nWhat type of food is this?",
+            "options": ["Fast Food", "Seafood", "Dessert", "Breakfast"],
+            "correct": 0
+        }
+    ]
+}
+
+
+active_questions = {}
+
+
+# --------------------------------------------------
+# MENUS
+# --------------------------------------------------
 
 def main_menu():
     kb = InlineKeyboardMarkup(row_width=2)
@@ -97,62 +242,132 @@ def game_menu():
     return kb
 
 
-def answer_menu(options, game):
+def answer_menu(options, game, question_id):
     kb = InlineKeyboardMarkup(row_width=2)
 
     for i, option in enumerate(options):
         kb.add(
             InlineKeyboardButton(
                 option,
-                callback_data=f"answer:{game}:{i}"
+                callback_data=f"answer:{game}:{question_id}:{i}"
             )
         )
 
     return kb
 
 
-# Demo questions
-QUESTIONS = {
-    "picture": [
-        {
-            "question": (
-                "🖼️ MYSTERY PICTURE (DEMO)\n\n"
-                "Clue: It tells the time and is worn on your wrist."
-            ),
-            "options": ["Watch", "Phone", "Ring", "Wallet"],
-            "correct": 0
-        }
-    ],
+def after_game_menu(game):
+    kb = InlineKeyboardMarkup(row_width=1)
 
-    "emoji": [
-        {
-            "question": (
-                "😀 EMOJI DECODE\n\n"
-                "🍎📱\n\n"
-                "What brand does this represent?"
-            ),
-            "options": ["Samsung", "Apple", "Nokia", "Huawei"],
-            "correct": 1
-        },
-        {
-            "question": (
-                "😀 EMOJI DECODE\n\n"
-                "🐱🐟\n\n"
-                "What animal is this?"
-            ),
-            "options": ["Dog", "Bird", "Cat", "Fish"],
-            "correct": 2
-        }
+    kb.add(
+        InlineKeyboardButton(
+            "🔄 Play Again",
+            callback_data=f"play:{game}"
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
+            "🎮 Other Games",
+            callback_data="games"
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
+            "⬅️ Main Menu",
+            callback_data="home"
+        )
+    )
+
+    return kb
+
+
+# --------------------------------------------------
+# START A RANDOM QUESTION
+# --------------------------------------------------
+
+def start_question(user_id, chat_id, game):
+
+    all_questions = QUESTIONS[game]
+    completed = get_completed(user_id, game)
+
+    remaining = [
+        q for q in all_questions
+        if q["id"] not in completed
     ]
-}
+
+    total = len(all_questions)
+    done = len(completed)
+
+    if not remaining:
+
+        game_name = (
+            "Mystery Picture"
+            if game == "picture"
+            else "Emoji Decode"
+        )
+
+        bot.send_message(
+            chat_id,
+            "🏆 GAME COMPLETED!\n\n"
+            f"You have completed all {total} "
+            f"{game_name} questions.\n\n"
+            "No more questions are available "
+            "for this game.\n\n"
+            "Thank you for playing!",
+            reply_markup=game_menu()
+        )
+
+        return
+
+    question = random.choice(remaining)
+
+    active_questions[user_id] = {
+        "game": game,
+        "question_id": question["id"],
+        "correct": question["correct"]
+    }
+
+    progress = f"Question {done + 1}/{total}"
+
+    markup = answer_menu(
+        question["options"],
+        game,
+        question["id"]
+    )
+
+    if game == "picture":
+
+        bot.send_photo(
+            chat_id,
+            question["photo"],
+            caption=(
+                f"🖼️ MYSTERY PICTURE\n\n"
+                f"{progress}\n\n"
+                f"{question['question']}"
+            ),
+            reply_markup=markup
+        )
+
+    else:
+
+        bot.send_message(
+            chat_id,
+            f"😀 EMOJI DECODE\n\n"
+            f"{progress}\n\n"
+            f"{question['question']}",
+            reply_markup=markup
+        )
 
 
-active_questions = {}
+# --------------------------------------------------
+# START AND REFERRAL
+# --------------------------------------------------
 
-
-# START AND REFERRAL SYSTEM
 @bot.message_handler(commands=["start"])
 def start(message):
+
     user_id = message.from_user.id
     parts = message.text.split()
 
@@ -163,13 +378,12 @@ def start(message):
 
     with connect() as db:
 
-        existing_user = db.execute(
+        existing = db.execute(
             "SELECT 1 FROM users WHERE user_id=?",
             (user_id,)
         ).fetchone()
 
-        # Only genuinely new users can trigger a referral reward
-        if existing_user is None:
+        if existing is None:
 
             db.execute(
                 """
@@ -214,7 +428,10 @@ def start(message):
     )
 
 
-# BUTTON HANDLERS
+# --------------------------------------------------
+# CALLBACKS
+# --------------------------------------------------
+
 @bot.callback_query_handler(func=lambda call: True)
 def buttons(call):
 
@@ -234,73 +451,149 @@ def buttons(call):
 
         bot.send_message(
             chat_id,
-            "🎮 MYSTERY GAMES",
+            "🎮 MYSTERY GAMES\n\n"
+            "Choose your game!",
             reply_markup=game_menu()
         )
 
     elif data in ("picture", "emoji"):
 
-        question = QUESTIONS[data][0]
+        active_questions.pop(user_id, None)
+        start_question(user_id, chat_id, data)
 
-        active_questions[user_id] = {
-            "game": data,
-            "correct": question["correct"],
-            "answered": False
-        }
+    elif data.startswith("play:"):
 
-        bot.send_message(
-            chat_id,
-            question["question"],
-            reply_markup=answer_menu(question["options"], data)
-        )
+        game = data.split(":")[1]
+
+        if game not in QUESTIONS:
+            bot.answer_callback_query(
+                call.id,
+                "Invalid game."
+            )
+            return
+
+        active_questions.pop(user_id, None)
+        start_question(user_id, chat_id, game)
 
     elif data.startswith("answer:"):
 
         parts = data.split(":")
+
+        if len(parts) != 4:
+            bot.answer_callback_query(call.id, "Invalid answer.")
+            return
+
         game = parts[1]
-        choice = int(parts[2])
+        question_id = int(parts[2])
+        choice = int(parts[3])
 
         current = active_questions.get(user_id)
 
-        if not current or current["game"] != game:
+        if (
+            not current
+            or current["game"] != game
+            or current["question_id"] != question_id
+        ):
 
             bot.answer_callback_query(
                 call.id,
-                "Please start a new question."
+                "This question is no longer active."
             )
             return
 
-        if current["answered"]:
+        question = next(
+            (
+                q for q in QUESTIONS[game]
+                if q["id"] == question_id
+            ),
+            None
+        )
 
-            bot.answer_callback_query(
-                call.id,
-                "You already answered this question."
-            )
+        if question is None:
+            bot.answer_callback_query(call.id, "Question not found.")
             return
 
-        current["answered"] = True
+        # Mark question as completed only once.
+        with connect() as db:
 
-        if choice == current["correct"]:
+            result = db.execute(
+                """
+                INSERT OR IGNORE INTO completed_questions
+                (user_id, game, question_id)
+                VALUES (?, ?, ?)
+                """,
+                (user_id, game, question_id)
+            )
 
-            add_points(user_id, POINTS_PER_CORRECT)
+            if result.rowcount != 1:
 
-            bot.send_message(
-                chat_id,
+                active_questions.pop(user_id, None)
+
+                bot.answer_callback_query(
+                    call.id,
+                    "You already answered this question."
+                )
+                return
+
+            correct = choice == question["correct"]
+
+            if correct:
+
+                db.execute(
+                    """
+                    UPDATE users
+                    SET points=points+?
+                    WHERE user_id=?
+                    """,
+                    (POINTS_PER_CORRECT, user_id)
+                )
+
+        active_questions.pop(user_id, None)
+
+        bot.answer_callback_query(
+            call.id,
+            "Answer submitted!"
+        )
+
+        completed = get_completed(user_id, game)
+        total = len(QUESTIONS[game])
+
+        if correct:
+
+            result_text = (
                 "🎉 CORRECT ANSWER!\n\n"
                 f"+{POINTS_PER_CORRECT} Mystery Points earned!"
             )
 
         else:
 
-            bot.send_message(
-                chat_id,
-                "❌ Incorrect answer. Better luck next time!"
+            correct_answer = question["options"][question["correct"]]
+
+            result_text = (
+                "❌ INCORRECT ANSWER!\n\n"
+                f"The correct answer was: {correct_answer}\n\n"
+                "No points earned."
+            )
+
+        if len(completed) == total:
+
+            result_text += (
+                f"\n\n🏆 GAME COMPLETED!\n"
+                f"You have finished all {total} questions.\n"
+                "No more questions are available for this game."
+            )
+
+        else:
+
+            result_text += (
+                f"\n\n📊 Progress: {len(completed)}/{total}\n"
+                "You can continue with a new question!"
             )
 
         bot.send_message(
             chat_id,
-            "Play again?",
-            reply_markup=game_menu()
+            result_text,
+            reply_markup=after_game_menu(game)
         )
 
     elif data == "wallet":
@@ -370,7 +663,10 @@ def buttons(call):
     bot.answer_callback_query(call.id)
 
 
+# --------------------------------------------------
 # ADMIN REFERRAL TEST
+# --------------------------------------------------
+
 @bot.message_handler(commands=["testref"])
 def test_referral(message):
 
@@ -480,8 +776,7 @@ def test_referral(message):
 
             bot.reply_to(
                 message,
-                "❌ REFERRAL TEST FAILED. "
-                "Check your referral code."
+                "❌ REFERRAL TEST FAILED."
             )
 
     except Exception as e:
