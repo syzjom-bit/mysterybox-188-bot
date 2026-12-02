@@ -119,14 +119,26 @@ def start(message):
     get_user(user_id)
 
     parts = message.text.split()
+
     if len(parts) > 1 and parts[1].isdigit():
         referrer = int(parts[1])
+
         if referrer != user_id:
+            get_user(referrer)
+
             with connect() as db:
-                db.execute("""
-                    UPDATE users SET referred_by=?
+                result = db.execute("""
+                    UPDATE users
+                    SET referred_by=?
                     WHERE user_id=? AND referred_by IS NULL
                 """, (referrer, user_id))
+
+                if result.rowcount == 1:
+                    db.execute("""
+                        UPDATE users
+                        SET points = points + ?
+                        WHERE user_id=?
+                    """, (REFERRAL_REWARD, referrer))
 
     bot.send_message(
         message.chat.id,
