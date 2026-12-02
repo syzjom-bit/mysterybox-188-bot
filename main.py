@@ -16,6 +16,7 @@ DB = "mysterybox.db"
 POINTS_PER_CORRECT = 50
 POINTS_PER_PESO = 2
 MIN_WITHDRAWAL = 2000
+REFERRAL_REWARD = 100
 
 def connect():
     return sqlite3.connect(DB)
