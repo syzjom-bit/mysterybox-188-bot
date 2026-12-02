@@ -274,17 +274,17 @@ def profile_text(user_id, first_name="", username=""):
     display_name = html.escape(first_name or "Player")
     display_username = f"@{html.escape(username)}" if username else "Not set"
     return (
-        "👤 <b>MY PROFILE</b>\\n━━━━━━━━━━━━━━━━━━\\n"
-        f"👋 <b>{display_name}</b>\\n🔖 Username: {display_username}\\n"
-        f"🆔 Telegram ID: <code>{user_id}</code>\\n\\n"
-        "💰 <b>WALLET OVERVIEW</b>\\n"
-        f"⭐ Balance: <b>{points:,} MP</b>\\n💵 Cash Value: <b>₱{cash_value(points):,.2f}</b>\\n\\n"
-        "🎮 <b>GAME ACTIVITY</b>\\n"
-        f"Questions Completed: <b>{games_completed}/15</b>\\n\\n"
-        "👥 <b>REFERRAL OVERVIEW</b>\\n"
-        f"Total Referrals: <b>{total_referrals}</b>\\n"
-        f"⏳ Pending Referrals: <b>{pending_referrals}</b>\\n"
-        f"✅ Valid Referrals: <b>{valid_referrals}</b>\\n"
+        "👤 <b>MY PROFILE</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"👋 <b>{display_name}</b>\n🔖 Username: {display_username}\n"
+        f"🆔 Telegram ID: <code>{user_id}</code>\n\n"
+        "💰 <b>WALLET OVERVIEW</b>\n"
+        f"⭐ Balance: <b>{points:,} MP</b>\n💵 Cash Value: <b>₱{cash_value(points):,.2f}</b>\n\n"
+        "🎮 <b>GAME ACTIVITY</b>\n"
+        f"Questions Completed: <b>{games_completed}/15</b>\n\n"
+        "👥 <b>REFERRAL OVERVIEW</b>\n"
+        f"Total Referrals: <b>{total_referrals}</b>\n"
+        f"⏳ Pending Referrals: <b>{pending_referrals}</b>\n"
+        f"✅ Valid Referrals: <b>{valid_referrals}</b>\n"
         f"🎁 Referral Earnings: <b>{valid_referrals * REFERRAL_REWARD:,} MP</b>"
     )
 
@@ -293,18 +293,18 @@ def referral_text(user_id):
     username = bot.get_me().username
     link = f"https://t.me/{username}?start={user_id}"
     return (
-        "👥 <b>REFER & EARN</b>\\n━━━━━━━━━━━━━━━━━━\\n"
-        "Invite your friends to MysteryBox 188 and earn rewards!\\n\\n"
-        f"🎁 <b>REWARD: +{REFERRAL_REWARD} MYSTERY POINTS</b>\\n"
-        "<b>How to receive your reward:</b>\\n"
-        "1. Share your personal referral link with a new friend.\\n"
-        "2. Your friend must start the bot using your link.\\n"
-        "3. Your friend must complete all 15 questions: 10 Mystery Picture and 5 Emoji Decode.\\n"
-        "4. Once all 15 are completed, your reward will be credited automatically.\\n\\n"
-        "✅ Wrong answers still count. Your friend only needs to answer and complete every question.\\n"
-        "⏳ The reward stays pending until all 15 questions are completed.\\n\\n"
-        "🔗 <b>YOUR PERSONAL REFERRAL LINK</b>\\n"
-        f'<a href="{html.escape(link, quote=True)}">Tap here to open your referral link</a>\\n\\n'
+        "👥 <b>REFER & EARN</b>\n━━━━━━━━━━━━━━━━━━\n"
+        "Invite your friends to MysteryBox 188 and earn rewards!\n\n"
+        f"🎁 <b>REWARD: +{REFERRAL_REWARD} MYSTERY POINTS</b>\n"
+        "<b>How to receive your reward:</b>\n"
+        "1. Share your personal referral link with a new friend.\n"
+        "2. Your friend must start the bot using your link.\n"
+        "3. Your friend must complete all 15 questions: 10 Mystery Picture and 5 Emoji Decode.\n"
+        "4. Once all 15 are completed, your reward will be credited automatically.\n\n"
+        "✅ Wrong answers still count. Your friend only needs to answer and complete every question.\n"
+        "⏳ The reward stays pending until all 15 questions are completed.\n\n"
+        "🔗 <b>YOUR PERSONAL REFERRAL LINK</b>\n"
+        f'<a href="{html.escape(link, quote=True)}">Tap here to open your referral link</a>\n\n'
         "Share your link and start earning!"
     )
 
@@ -332,10 +332,10 @@ def award_referral_if_qualified(invited_user_id):
     try:
         bot.send_message(
             inviter_id,
-            "🎉 <b>REFERRAL REWARD RECEIVED!</b>\\n━━━━━━━━━━━━━━━━━━\\n"
-            "Your invited friend has successfully completed all 15 game questions.\\n\\n"
-            f"⭐ You received <b>+{REFERRAL_REWARD} Mystery Points</b>!\\n"
-            f"💰 New wallet balance: <b>{balance:,} MP</b>\\n\\n"
+            "🎉 <b>REFERRAL REWARD RECEIVED!</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "Your invited friend has successfully completed all 15 game questions.\n\n"
+            f"⭐ You received <b>+{REFERRAL_REWARD} Mystery Points</b>!\n"
+            f"💰 New wallet balance: <b>{balance:,} MP</b>\n\n"
             "Thank you for inviting friends to MysteryBox 188!",
             parse_mode="HTML"
         )
