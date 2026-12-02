@@ -4,6 +4,7 @@ import sqlite3
 import random
 import re
 import html
+from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -319,20 +320,28 @@ def referral_text(user_id):
     username = bot.get_me().username
     link = f"https://t.me/{username}?start={user_id}"
     return (
-        "👥 <b>REFER & EARN</b>\n━━━━━━━━━━━━━━━━━━\n"
-        "Invite your friends to MysteryBox 188 and earn rewards!\n\n"
-        f"🎁 <b>REWARD: +{REFERRAL_REWARD} MYSTERY POINTS</b>\n"
-        "<b>How to receive your reward:</b>\n"
-        "1. Share your personal referral link with a new friend.\n"
-        "2. Your friend must start the bot using your link.\n"
-        "3. Your friend must complete all 15 questions: 10 Mystery Picture and 5 Emoji Decode.\n"
-        "4. Once all 15 are completed, your reward will be credited automatically.\n\n"
-        "✅ Wrong answers still count. Your friend only needs to answer and complete every question.\n"
-        "⏳ The reward stays pending until all 15 questions are completed.\n\n"
-        "🔗 <b>YOUR PERSONAL REFERRAL LINK</b>\n"
-        f'<a href="{html.escape(link, quote=True)}">Tap here to open your referral link</a>\n\n'
-        "Share your link and start earning!"
+        "👥 <b>REFER & EARN</b>\n"
+        f"🎁 Earn <b>+{REFERRAL_REWARD} MP</b> for every valid referral.\n\n"
+        "<b>How it works</b>\n"
+        "1. Invite a new friend using your link.\n"
+        "2. They must complete all 15 questions (10 Picture + 5 Emoji).\n"
+        "3. You receive 100 MP automatically.\n\n"
+        "✅ Wrong answers count.\n"
+        "⏳ Reward is pending until all 15 are completed.\n\n"
+        "🔗 <b>YOUR REFERRAL LINK</b>\n"
+        f"<code>{html.escape(link)}</code>\n\n"
+        "Copy the link above or tap the button below to share it."
     )
+
+
+def referral_share_keyboard(user_id):
+    username = bot.get_me().username
+    link = f"https://t.me/{username}?start={user_id}"
+    share_url = "https://t.me/share/url?url=" + quote(link, safe="") + "&text=" + quote("Join MysteryBox 188 and earn rewards!", safe="")
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("📤 SHARE REFERRAL LINK", url=share_url))
+    kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
+    return kb
 
 
 def award_referral_if_qualified(invited_user_id):
@@ -613,7 +622,7 @@ def callbacks(call):
             back_to_home_menu()
         )
     elif data == "refer":
-        show_page(call, referral_text(uid), back_to_home_menu())
+        show_page(call, referral_text(uid), referral_share_keyboard(uid))
     elif data == "withdraw":
         points = get_user(uid)
         with connect() as db:
