@@ -2,6 +2,8 @@
 import os
 import sqlite3
 import random
+import re
+import html
 from datetime import datetime, timezone, timedelta
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -126,6 +128,7 @@ QUESTIONS = {
 
 active_questions = {}
 pending_actions = {}  # in-memory conversation steps; pending withdrawals themselves are in SQLite
+broadcast_drafts = {}
 
 # ---------------- MENUS ----------------
 
@@ -172,6 +175,7 @@ def admin_menu():
         InlineKeyboardButton("👥 Users", callback_data="admin:users:0"),
         InlineKeyboardButton("🏦 Withdrawals", callback_data="admin:withdrawals:0"),
         InlineKeyboardButton("📊 Statistics", callback_data="admin:stats"),
+        InlineKeyboardButton("📣 Broadcast", callback_data="admin:broadcast"),
         InlineKeyboardButton("📖 Admin Help", callback_data="admin:help")
     )
     return kb
@@ -181,6 +185,14 @@ def withdrawal_buttons(wid):
     kb.add(
         InlineKeyboardButton("✅ Approve", callback_data=f"wd:approve:{wid}"),
         InlineKeyboardButton("❌ Reject", callback_data=f"wd:reject:{wid}")
+    )
+    return kb
+
+def broadcast_confirm_buttons():
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("✅ Send to All Users", callback_data="broadcast:confirm"),
+        InlineKeyboardButton("❌ Cancel", callback_data="broadcast:cancel")
     )
     return kb
 
@@ -410,7 +422,7 @@ def callbacks(call):
     chat_id = call.message.chat.id
     data = call.data
 
-    if data.startswith("admin:") or data.startswith("wd:"):
+    if data.startswith("admin:") or data.startswith("wd:") or data.startswith("broadcast:"):
         if not is_admin(uid):
             bot.answer_callback_query(call.id, "Admin only.")
             return
@@ -515,6 +527,16 @@ def callbacks(call):
             bot.send_message(chat_id, "No pending withdrawals.")
         for wid, user_id, pts, details in rows:
             bot.send_message(chat_id, f"🏦 REQUEST #{wid}\nUser: {user_id}\nPoints: {pts:,}\nValue: ₱{pts/POINTS_PER_PESO:,.2f}\nPayout details: {details}", reply_markup=withdrawal_buttons(wid))
+    elif data == "admin:broadcast":
+        pending_actions[uid] = {"step": "broadcast_message"}
+        bot.send_message(
+            chat_id,
+            "📣 <b>ANNOUNCEMENT BROADCAST</b>\n\n"
+            "Send the announcement you want all registered users to receive.\n"
+            "You will see a preview and must confirm before it is sent.\n\n"
+            "Send /cancel to stop.",
+            parse_mode="HTML"
+        )
     elif data == "admin:stats":
         with connect() as db:
             users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
@@ -557,6 +579,41 @@ def callbacks(call):
                     db.execute("DELETE FROM banned_users WHERE user_id=?", (target,))
                     db.execute("DELETE FROM users WHERE user_id=?", (target,))
                     bot.send_message(chat_id, f"User {target} deleted. Historical withdrawal records retained.")
+    elif data == "broadcast:cancel":
+        broadcast_drafts.pop(uid, None)
+        bot.answer_callback_query(call.id, "Broadcast cancelled.")
+        bot.send_message(chat_id, "❌ Announcement cancelled.")
+    elif data == "broadcast:confirm":
+        draft = broadcast_drafts.pop(uid, None)
+        if not draft:
+            bot.answer_callback_query(call.id, "No announcement is waiting.")
+            return
+        with connect() as db:
+            recipients = [row[0] for row in db.execute(
+                "SELECT user_id FROM users WHERE user_id != ? ORDER BY user_id",
+                (ADMIN_ID,)
+            ).fetchall()]
+        sent = 0
+        failed = 0
+        for recipient_id in recipients:
+            try:
+                bot.send_message(recipient_id, draft)
+                sent += 1
+            except Exception:
+                failed += 1
+        bot.answer_callback_query(call.id, "Broadcast finished.")
+        try:
+            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        bot.send_message(
+            chat_id,
+            "📣 <b>BROADCAST COMPLETED</b>\n\n"
+            f"✅ Successfully sent: <b>{sent}</b>\n"
+            f"⚠️ Failed / unreachable: <b>{failed}</b>\n"
+            f"👥 Total recipients: <b>{len(recipients)}</b>",
+            parse_mode="HTML"
+        )
     elif data.startswith("wd:"):
         _, action, wid_text = data.split(":")
         wid = int(wid_text)
@@ -581,9 +638,30 @@ def callbacks(call):
             pass
         try:
             if action == "approve":
-                bot.send_message(target, f"✅ Withdrawal request #{wid} approved. Please coordinate actual payout with the administrator.")
+                bot.send_message(
+                    target,
+                    "✅ <b>WITHDRAWAL REQUEST APPROVED</b>\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    f"🧾 Request ID: <b>#{wid}</b>\n"
+                    f"⭐ Amount: <b>{points:,} MP</b>\n"
+                    f"💵 Cash value: <b>₱{points/POINTS_PER_PESO:,.2f}</b>\n\n"
+                    "Your request has been approved by the administrator. "
+                    "Please wait for the payout confirmation. Approval does not mean the GCash transfer has already been sent.",
+                    parse_mode="HTML"
+                )
             else:
-                bot.send_message(target, f"❌ Withdrawal request #{wid} rejected. {points:,} points have been returned to your wallet.")
+                new_balance = get_user(target)
+                bot.send_message(
+                    target,
+                    "❌ <b>WITHDRAWAL REQUEST NOT APPROVED</b>\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    f"🧾 Request ID: <b>#{wid}</b>\n"
+                    f"⭐ Returned points: <b>{points:,} MP</b>\n"
+                    f"💰 Updated wallet balance: <b>{new_balance:,} MP</b>\n\n"
+                    "Your points have been returned to your wallet. "
+                    "If you need clarification, please contact Player Support.",
+                    parse_mode="HTML"
+                )
         except Exception:
             pass
 
@@ -609,6 +687,31 @@ def handle_pending_action(message):
         bot.reply_to(message, "Your account is restricted.")
         return
 
+    if state["step"] == "broadcast_message":
+        if not is_admin(uid):
+            pending_actions.pop(uid, None)
+            return
+        announcement = message.text.strip()
+        if not announcement or len(announcement) > 3500:
+            bot.reply_to(message, "Announcement must be between 1 and 3,500 characters. Try again or /cancel.")
+            return
+        pending_actions.pop(uid, None)
+        broadcast_drafts[uid] = announcement
+        with connect() as db:
+            recipient_count = db.execute("SELECT COUNT(*) FROM users WHERE user_id != ?", (ADMIN_ID,)).fetchone()[0]
+        bot.send_message(
+            message.chat.id,
+            "📣 <b>ANNOUNCEMENT PREVIEW</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"{html.escape(announcement)}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"👥 Recipients: <b>{recipient_count}</b> registered users\n\n"
+            "Send this announcement to everyone?",
+            parse_mode="HTML",
+            reply_markup=broadcast_confirm_buttons()
+        )
+        return
+
     if state["step"] == "amount":
         raw = message.text.strip().replace(",", "")
         if not raw.isdigit():
@@ -626,16 +729,40 @@ def handle_pending_action(message):
                 bot.reply_to(message, "Insufficient balance or an existing pending request. Please check your wallet.")
                 return
         state["amount"] = amount
-        state["step"] = "details"
-        bot.reply_to(message, "Send your GCash name and number (or other payout details). Check carefully before sending.")
+        state["step"] = "gcash_name"
+        bot.reply_to(
+            message,
+            "🏦 <b>WITHDRAWAL DETAILS</b>\n\n"
+            "Please enter the <b>GCash Account Name</b> exactly as registered.\n\n"
+            "Send /cancel to stop.",
+            parse_mode="HTML"
+        )
         return
 
-    if state["step"] == "details":
-        details = message.text.strip()
-        if len(details) < 5 or len(details) > 300:
-            bot.reply_to(message, "Payout details must be 5–300 characters. Try again or /cancel.")
+    if state["step"] == "gcash_name":
+        gcash_name = message.text.strip()
+        if len(gcash_name) < 2 or len(gcash_name) > 80 or any(ch.isdigit() for ch in gcash_name):
+            bot.reply_to(message, "Please enter a valid GCash account name (2–80 characters, no numbers). Try again or /cancel.")
+            return
+        state["gcash_name"] = gcash_name
+        state["step"] = "gcash_number"
+        bot.reply_to(
+            message,
+            "📱 <b>GCASH NUMBER</b>\n\n"
+            "Now enter your 11-digit GCash number (example: <code>09XXXXXXXXX</code>).\n\n"
+            "Send /cancel to stop.",
+            parse_mode="HTML"
+        )
+        return
+
+    if state["step"] == "gcash_number":
+        gcash_number = re.sub(r"[\s-]", "", message.text.strip())
+        if not re.fullmatch(r"09\d{9}|\+639\d{9}", gcash_number):
+            bot.reply_to(message, "Invalid GCash number. Enter 09XXXXXXXXX or +639XXXXXXXXX. Try again or /cancel.")
             return
         amount = state["amount"]
+        gcash_name = state["gcash_name"]
+        details = f"GCash Name: {gcash_name}\nGCash Number: {gcash_number}"
         # Atomic reservation and request creation; prevents overspending/race conditions.
         with connect() as db:
             cur = db.execute(
@@ -658,11 +785,37 @@ def handle_pending_action(message):
             )
             wid = cur.lastrowid
         pending_actions.pop(uid, None)
-        bot.reply_to(message, f"✅ Withdrawal request #{wid} submitted.\nReserved: {amount:,} points (₱{amount/POINTS_PER_PESO:,.2f}).\nYour points are reserved while pending. If rejected, they will be returned.")
+        bot.reply_to(
+            message,
+            "✅ <b>WITHDRAWAL REQUEST SUBMITTED</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🧾 Request ID: <b>#{wid}</b>\n"
+            f"⭐ Amount: <b>{amount:,} MP</b>\n"
+            f"💵 Cash value: <b>₱{amount/POINTS_PER_PESO:,.2f}</b>\n"
+            f"👤 GCash Name: <b>{html.escape(gcash_name)}</b>\n"
+            f"📱 GCash Number: <code>{gcash_number}</code>\n\n"
+            "⏳ <b>Status:</b> Pending Review & Processing\n"
+            "Please wait while the administrator checks and processes your withdrawal request. "
+            "You will receive a notification once it has been reviewed. "
+            "Your points are reserved while pending and will be returned if the request is rejected.",
+            parse_mode="HTML"
+        )
         try:
-            bot.send_message(ADMIN_ID, f"🏦 NEW WITHDRAWAL #{wid}\nUser ID: {uid}\nAmount: {amount:,} points\nValue: ₱{amount/POINTS_PER_PESO:,.2f}\nPayout details: {details}", reply_markup=withdrawal_buttons(wid))
+            bot.send_message(
+                ADMIN_ID,
+                "🏦 <b>NEW WITHDRAWAL REQUEST</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"🧾 Request ID: <b>#{wid}</b>\n"
+                f"👤 User ID: <code>{uid}</code>\n"
+                f"⭐ Amount: <b>{amount:,} MP</b>\n"
+                f"💵 Cash value: <b>₱{amount/POINTS_PER_PESO:,.2f}</b>\n"
+                f"👤 GCash Name: <b>{html.escape(gcash_name)}</b>\n"
+                f"📱 GCash Number: <code>{gcash_number}</code>",
+                parse_mode="HTML",
+                reply_markup=withdrawal_buttons(wid)
+            )
         except Exception:
-            bot.send_message(message.chat.id, "Your request is saved, but the admin notification could not be sent. Please contact support.")
+            bot.send_message(message.chat.id, "⚠️ Your request was saved successfully, but the administrator notification could not be delivered. Please contact Player Support.")
 
 # ---------------- ADMIN TEST ----------------
 
