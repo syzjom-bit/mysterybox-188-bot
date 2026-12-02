@@ -148,12 +148,37 @@ def main_menu():
     )
     return kb
 
+def back_to_home_menu():
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
+    return kb
+
+def show_page(call, text, reply_markup=None, disable_web_page_preview=True):
+    """Edit the tapped menu message to keep the chat tidy; send a new one only if editing is unavailable."""
+    try:
+        bot.edit_message_text(
+            text,
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            disable_web_page_preview=disable_web_page_preview
+        )
+    except Exception:
+        bot.send_message(
+            call.message.chat.id,
+            text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            disable_web_page_preview=disable_web_page_preview
+        )
+
 def game_menu():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
-        InlineKeyboardButton("🖼️ Mystery Picture", callback_data="picture"),
-        InlineKeyboardButton("😀 Emoji Decode", callback_data="emoji"),
-        InlineKeyboardButton("⬅️ Main Menu", callback_data="home")
+        InlineKeyboardButton("🖼️ MYSTERY PICTURE", callback_data="picture"),
+        InlineKeyboardButton("😀 EMOJI DECODE", callback_data="emoji"),
+        InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home")
     )
     return kb
 
@@ -166,9 +191,9 @@ def answer_menu(options, game, question_id):
 def after_game_menu(game):
     kb = InlineKeyboardMarkup(row_width=1)
     kb.add(
-        InlineKeyboardButton("🔄 Next Question", callback_data=f"play:{game}"),
-        InlineKeyboardButton("🎮 Other Games", callback_data="games"),
-        InlineKeyboardButton("⬅️ Main Menu", callback_data="home")
+        InlineKeyboardButton("🔄 NEXT QUESTION", callback_data=f"play:{game}"),
+        InlineKeyboardButton("🎮 OTHER GAMES", callback_data="games"),
+        InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home")
     )
     return kb
 
@@ -241,10 +266,11 @@ def welcome_text(user_id):
     points = get_user(user_id)
     return (
         "🎁 <b>WELCOME TO MYSTERYBOX 188!</b>\n"
-        "Your daily dose of mystery, games, and rewards.\n\n"
-        f"⭐ <b>YOUR POINTS:</b> {points:,} MP\n"
+        "Play games, earn Mystery Points, and enjoy rewards.\n\n"
+        f"⭐ <b>YOUR BALANCE:</b> {points:,} MP\n"
         f"💵 <b>CASH VALUE:</b> ₱{cash_value(points):,.2f}\n\n"
-        "Choose an option below to get started."
+        "🎯 <b>PLAY • EARN • REDEEM</b>\n"
+        "Choose an option below to continue."
     )
 
 def wallet_text(user_id):
@@ -521,9 +547,18 @@ def callbacks(call):
         return
 
     if data == "home":
-        bot.send_message(chat_id, welcome_text(uid), parse_mode="HTML", reply_markup=main_menu())
+        show_page(call, welcome_text(uid), main_menu())
     elif data == "games":
-        bot.send_message(chat_id, "🎮 <b>MYSTERY GAMES</b>\n\nChoose a game below. Each correct answer earns <b>50 Mystery Points</b>.\n\nComplete each question once.", parse_mode="HTML", reply_markup=game_menu())
+        games_kb = game_menu()
+        show_page(
+            call,
+            "🎮 <b>MYSTERY GAMES</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "Choose a game to begin.\n\n"
+            "⭐ Correct answer: <b>+50 MP</b>\n"
+            "📌 Each question can only be completed once.\n"
+            "🎯 Complete all 15 questions to finish both games.",
+            games_kb
+        )
     elif data in ("picture", "emoji"):
         active_questions.pop(uid, None)
         start_question(uid, chat_id, data)
@@ -572,13 +607,13 @@ def callbacks(call):
     elif data == "wallet":
         bot.send_message(chat_id, wallet_text(uid), parse_mode="HTML")
     elif data == "profile":
-        bot.send_message(
-            chat_id,
+        show_page(
+            call,
             profile_text(uid, call.from_user.first_name, call.from_user.username),
-            parse_mode="HTML"
+            back_to_home_menu()
         )
     elif data == "refer":
-        bot.send_message(chat_id, referral_text(uid), parse_mode="HTML", disable_web_page_preview=True)
+        show_page(call, referral_text(uid), back_to_home_menu())
     elif data == "withdraw":
         points = get_user(uid)
         with connect() as db:
@@ -602,9 +637,9 @@ def callbacks(call):
                 db.execute("UPDATE users SET points=points+?, daily_claim_date=? WHERE user_id=?", (DAILY_BONUS, today, uid))
                 balance = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()[0]
         if already_claimed:
-            bot.send_message(chat_id, f"🎁 <b>DAILY BONUS</b>\n\nYou have already claimed today's bonus.\nCome back tomorrow for another {DAILY_BONUS} Mystery Points!\n\n⭐ Current balance: <b>{balance:,} MP</b>", parse_mode="HTML")
+            bot.send_message(chat_id, f"🎁 <b>DAILY BONUS</b>\n\nYou have already claimed today's bonus.\nCome back tomorrow for another {DAILY_BONUS} Mystery Points!\n\n⭐ Current balance: <b>{balance:,} MP</b>", parse_mode="HTML", reply_markup=back_to_home_menu())
         else:
-            bot.send_message(chat_id, f"🎉 <b>DAILY BONUS CLAIMED!</b>\n\nYou received <b>+{DAILY_BONUS} Mystery Points</b>.\n\n⭐ New balance: <b>{balance:,} MP</b>\n💵 Cash value: <b>₱{cash_value(balance):,.2f}</b>\n\nCome back tomorrow for your next bonus!", parse_mode="HTML")
+            bot.send_message(chat_id, f"🎉 <b>DAILY BONUS CLAIMED!</b>\n\nYou received <b>+{DAILY_BONUS} Mystery Points</b>.\n\n⭐ New balance: <b>{balance:,} MP</b>\n💵 Cash value: <b>₱{cash_value(balance):,.2f}</b>\n\nCome back tomorrow for your next bonus!", parse_mode="HTML", reply_markup=back_to_home_menu())
     elif data == "promotions":
         bot.send_message(chat_id, "📢 <b>PROMOTIONS</b>\n\nNo promotions available right now. Stay tuned for upcoming rewards!", parse_mode="HTML")
     elif data == "support":
