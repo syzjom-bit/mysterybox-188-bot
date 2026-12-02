@@ -13,6 +13,7 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DATABASE_URL = os.getenv("DATABASE_URL")
+WELCOME_GIF_FILE_ID = os.getenv("WELCOME_GIF_FILE_ID", "").strip()
 
 if not TOKEN:
     raise ValueError("Missing BOT_TOKEN environment variable")
@@ -417,6 +418,20 @@ def award_referral_if_qualified(invited_user_id):
 
 # ---------------- USER COMMANDS ----------------
 
+@bot.message_handler(content_types=["animation"])
+def capture_welcome_animation(message):
+    # Only the bot owner can register the welcome GIF.
+    if message.from_user and message.from_user.id == ADMIN_ID:
+        file_id = message.animation.file_id
+        bot.reply_to(
+            message,
+            "✅ Welcome GIF received!\n\n"
+            "Copy this file_id into Railway as WELCOME_GIF_FILE_ID:\n"
+            f"<code>{file_id}</code>",
+            parse_mode="HTML"
+        )
+
+
 @bot.message_handler(commands=["start"])
 def start(message):
     uid = message.from_user.id
@@ -437,7 +452,16 @@ def start(message):
     if is_banned(uid):
         bot.send_message(message.chat.id, "⛔ Your account is restricted. Please contact support.")
         return
-    bot.send_message(message.chat.id, welcome_text(uid), parse_mode="HTML", reply_markup=main_menu())
+    if WELCOME_GIF_FILE_ID:
+        bot.send_animation(
+            message.chat.id,
+            WELCOME_GIF_FILE_ID,
+            caption=welcome_text(uid),
+            parse_mode="HTML",
+            reply_markup=main_menu()
+        )
+    else:
+        bot.send_message(message.chat.id, welcome_text(uid), parse_mode="HTML", reply_markup=main_menu())
 
 @bot.message_handler(commands=["admin"])
 def admin_command(message):
