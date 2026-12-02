@@ -142,12 +142,9 @@ def main_menu():
     kb.add(
         InlineKeyboardButton("🎮 PLAY GAMES", callback_data="games"),
         InlineKeyboardButton("🎁 DAILY BONUS", callback_data="daily"),
-        InlineKeyboardButton("💰 MY WALLET", callback_data="wallet"),
         InlineKeyboardButton("👤 MY PROFILE", callback_data="profile"),
         InlineKeyboardButton("👥 REFER & EARN", callback_data="refer"),
-        InlineKeyboardButton("🏦 WITHDRAW", callback_data="withdraw"),
-        InlineKeyboardButton("📢 PROMOTIONS", callback_data="promotions"),
-        InlineKeyboardButton("🎧 SUPPORT", callback_data="support")
+        InlineKeyboardButton("🏦 WITHDRAW", callback_data="withdraw")
     )
     return kb
 
@@ -278,7 +275,10 @@ def profile_text(user_id, first_name="", username=""):
         f"👋 <b>{display_name}</b>\n🔖 Username: {display_username}\n"
         f"🆔 Telegram ID: <code>{user_id}</code>\n\n"
         "💰 <b>WALLET OVERVIEW</b>\n"
-        f"⭐ Balance: <b>{points:,} MP</b>\n💵 Cash Value: <b>₱{cash_value(points):,.2f}</b>\n\n"
+        f"⭐ Available Balance: <b>{points:,} MP</b>\n"
+        f"💵 Estimated Cash Value: <b>₱{cash_value(points):,.2f}</b>\n"
+        f"📌 Conversion Rate: 2 MP = ₱1\n"
+        f"🏦 Minimum Withdrawal: {MIN_WITHDRAWAL:,} MP (₱{cash_value(MIN_WITHDRAWAL):,.2f})\n\n"
         "🎮 <b>GAME ACTIVITY</b>\n"
         f"Questions Completed: <b>{games_completed}/15</b>\n\n"
         "👥 <b>REFERRAL OVERVIEW</b>\n"
