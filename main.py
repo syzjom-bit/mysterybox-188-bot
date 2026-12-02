@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import random
+from datetime import datetime, timezone, timedelta
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -21,6 +22,8 @@ POINTS_PER_CORRECT = 50
 POINTS_PER_PESO = 2
 MIN_WITHDRAWAL = 2000
 REFERRAL_REWARD = 100
+DAILY_BONUS = 5
+PH_TIMEZONE = timezone(timedelta(hours=8))  # Philippines time
 
 # ---------------- DATABASE ----------------
 
@@ -38,6 +41,9 @@ def setup():
                 referred_by INTEGER DEFAULT NULL
             )
         """)
+        user_cols = {row[1] for row in db.execute("PRAGMA table_info(users)")}
+        if "daily_claim_date" not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN daily_claim_date TEXT")
         db.execute("""
             CREATE TABLE IF NOT EXISTS withdrawals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -126,9 +132,10 @@ pending_actions = {}  # in-memory conversation steps; pending withdrawals themse
 def main_menu():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
-        InlineKeyboardButton("🎁 MYSTERY GAMES", callback_data="games"),
-        InlineKeyboardButton("👥 REFER & EARN", callback_data="refer"),
+        InlineKeyboardButton("🎮 PLAY GAMES", callback_data="games"),
+        InlineKeyboardButton("🎁 DAILY BONUS", callback_data="daily"),
         InlineKeyboardButton("💰 MY WALLET", callback_data="wallet"),
+        InlineKeyboardButton("👥 REFER FRIENDS", callback_data="refer"),
         InlineKeyboardButton("🏦 WITHDRAW", callback_data="withdraw"),
         InlineKeyboardButton("📢 PROMOTIONS", callback_data="promotions"),
         InlineKeyboardButton("🎧 SUPPORT", callback_data="support")
@@ -201,16 +208,42 @@ def start_question(user_id, chat_id, game):
     remaining = [q for q in QUESTIONS[game] if q["id"] not in done]
     total = len(QUESTIONS[game])
     if not remaining:
-        bot.send_message(chat_id, f"🏆 GAME COMPLETED!\n\nYou have completed all {total} questions. No more questions are available for this game.", reply_markup=game_menu())
+        bot.send_message(chat_id, f"🏆 GAME COMPLETED!\n\nYou have completed all {total} questions. No more questions are available for this game.", parse_mode="HTML", reply_markup=game_menu())
         return
     q = random.choice(remaining)
     active_questions[user_id] = {"game": game, "question_id": q["id"], "correct": q["correct"]}
     progress = f"Question {len(done)+1}/{total}"
     markup = answer_menu(q["options"], game, q["id"])
     if game == "picture":
-        bot.send_photo(chat_id, q["photo"], caption=f"🖼️ MYSTERY PICTURE\n\n{progress}\n\n{q['question']}", reply_markup=markup)
+        bot.send_photo(chat_id, q["photo"], caption=f"🖼️ <b>MYSTERY PICTURE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn 50 Mystery Points.", parse_mode="HTML", reply_markup=markup)
     else:
-        bot.send_message(chat_id, f"😀 EMOJI DECODE\n\n{progress}\n\n{q['question']}", reply_markup=markup)
+        bot.send_message(chat_id, f"😀 <b>EMOJI DECODE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn 50 Mystery Points.", parse_mode="HTML", reply_markup=markup)
+
+def cash_value(points):
+    return points / POINTS_PER_PESO
+
+def welcome_text(user_id):
+    points = get_user(user_id)
+    return (
+        "🎁 <b>WELCOME TO MYSTERYBOX 188!</b>\n"
+        "Your daily dose of mystery, games, and rewards.\n\n"
+        f"⭐ <b>YOUR POINTS:</b> {points:,} MP\n"
+        f"💵 <b>CASH VALUE:</b> ₱{cash_value(points):,.2f}\n\n"
+        "Choose an option below to get started."
+    )
+
+def wallet_text(user_id):
+    points = get_user(user_id)
+    return (
+        "💰 <b>MY WALLET</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"⭐ <b>Available Points</b>\n<code>{points:,} MP</code>\n\n"
+        f"💵 <b>Estimated Cash Value</b>\n<code>₱{cash_value(points):,.2f}</code>\n\n"
+        "📌 <b>CONVERSION RATE</b>\n"
+        "2 Mystery Points = ₱1\n"
+        f"🏦 Minimum withdrawal: {MIN_WITHDRAWAL:,} MP (₱{cash_value(MIN_WITHDRAWAL):,.2f})\n\n"
+        "Keep playing and collecting points!"
+    )
 
 # ---------------- USER COMMANDS ----------------
 
@@ -231,7 +264,7 @@ def start(message):
     if is_banned(uid):
         bot.send_message(message.chat.id, "⛔ Your account is restricted. Please contact support.")
         return
-    bot.send_message(message.chat.id, "🎁 Welcome to MysteryBox 188!\n\nChoose an option below:", reply_markup=main_menu())
+    bot.send_message(message.chat.id, welcome_text(uid), parse_mode="HTML", reply_markup=main_menu())
 
 @bot.message_handler(commands=["admin"])
 def admin_command(message):
@@ -246,7 +279,7 @@ def wallet_command(message):
         bot.reply_to(message, "⛔ Your account is restricted.")
         return
     points = get_user(uid)
-    bot.reply_to(message, f"💰 Balance: {points:,} Mystery Points\nCash value: ₱{points/POINTS_PER_PESO:,.2f}")
+    bot.reply_to(message, wallet_text(uid), parse_mode="HTML")
 
 @bot.message_handler(commands=["cancel"])
 def cancel_command(message):
@@ -386,9 +419,9 @@ def callbacks(call):
         return
 
     if data == "home":
-        bot.send_message(chat_id, "🏠 MAIN MENU", reply_markup=main_menu())
+        bot.send_message(chat_id, welcome_text(uid), parse_mode="HTML", reply_markup=main_menu())
     elif data == "games":
-        bot.send_message(chat_id, "🎮 MYSTERY GAMES", reply_markup=game_menu())
+        bot.send_message(chat_id, "🎮 <b>MYSTERY GAMES</b>\n\nChoose a game below. Each correct answer earns <b>50 Mystery Points</b>.\n\nComplete each question once.", parse_mode="HTML", reply_markup=game_menu())
     elif data in ("picture", "emoji"):
         active_questions.pop(uid, None)
         start_question(uid, chat_id, data)
@@ -424,15 +457,16 @@ def callbacks(call):
         bot.answer_callback_query(call.id, "Answer submitted.")
         done = len(completed_ids(uid, game))
         total = len(QUESTIONS[game])
-        result = ("🎉 CORRECT!\n\n+50 Mystery Points earned!" if correct
-                  else f"❌ INCORRECT!\n\nCorrect answer: {q['options'][q['correct']]}\nNo points earned.")
-        result += f"\n\n📊 Progress: {done}/{total}"
+        result = ("🎉 <b>WELL DONE! CORRECT ANSWER</b>\n\n⭐ <b>+50 Mystery Points</b> added to your wallet!" if correct
+                  else f"❌ <b>NOT QUITE!</b>\n\nCorrect answer: <b>{q['options'][q['correct']]}</b>\nNo points were awarded this time.")
+        balance = get_user(uid)
+        result += f"\n\n📊 <b>GAME PROGRESS</b>\n{done}/{total} questions completed\n⭐ Wallet balance: {balance:,} MP"
         if done == total:
-            result += "\n\n🏆 GAME COMPLETED! No more questions are available."
-        bot.send_message(chat_id, result, reply_markup=after_game_menu(game))
+            result += "\n\n🏆 <b>GAME COMPLETED!</b>\nYou have answered all available questions in this game."
+        bot.send_message(chat_id, result, parse_mode="HTML", reply_markup=after_game_menu(game))
     elif data == "wallet":
         points = get_user(uid)
-        bot.send_message(chat_id, f"💰 MY WALLET\n\n⭐ Mystery Points: {points:,}\n💵 Cash Value: ₱{points/POINTS_PER_PESO:,.2f}\n\nConversion: 2 Mystery Points = ₱1")
+        bot.send_message(chat_id, wallet_text(uid), parse_mode="HTML")
     elif data == "refer":
         username = bot.get_me().username
         link = f"https://t.me/{username}?start={uid}"
@@ -448,10 +482,25 @@ def callbacks(call):
         else:
             pending_actions[uid] = {"step": "amount"}
             bot.send_message(chat_id, f"🏦 WITHDRAWAL REQUEST\n\nAvailable balance: {points:,} points\nMinimum request: {MIN_WITHDRAWAL:,} points\n\nSend the amount of points you want to withdraw.\nSend /cancel to stop.")
+    elif data == "daily":
+        today = datetime.now(PH_TIMEZONE).date().isoformat()
+        with connect() as db:
+            row = db.execute("SELECT daily_claim_date FROM users WHERE user_id=?", (uid,)).fetchone()
+            if row and row[0] == today:
+                already_claimed = True
+                balance = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()[0]
+            else:
+                already_claimed = False
+                db.execute("UPDATE users SET points=points+?, daily_claim_date=? WHERE user_id=?", (DAILY_BONUS, today, uid))
+                balance = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()[0]
+        if already_claimed:
+            bot.send_message(chat_id, f"🎁 <b>DAILY BONUS</b>\n\nYou have already claimed today's bonus.\nCome back tomorrow for another {DAILY_BONUS} Mystery Points!\n\n⭐ Current balance: <b>{balance:,} MP</b>", parse_mode="HTML")
+        else:
+            bot.send_message(chat_id, f"🎉 <b>DAILY BONUS CLAIMED!</b>\n\nYou received <b>+{DAILY_BONUS} Mystery Points</b>.\n\n⭐ New balance: <b>{balance:,} MP</b>\n💵 Cash value: <b>₱{cash_value(balance):,.2f}</b>\n\nCome back tomorrow for your next bonus!", parse_mode="HTML")
     elif data == "promotions":
-        bot.send_message(chat_id, "📢 No promotions available yet.")
+        bot.send_message(chat_id, "📢 <b>PROMOTIONS</b>\n\nNo promotions available right now. Stay tuned for upcoming rewards!", parse_mode="HTML")
     elif data == "support":
-        bot.send_message(chat_id, "🎧 For support, please contact the administrator.")
+        bot.send_message(chat_id, "🎧 <b>PLAYER SUPPORT</b>\n\nNeed help with your account, points, or withdrawal? Please contact the administrator.\n\nWe are here to help!", parse_mode="HTML")
 
     # Admin panel navigation
     elif data == "admin:home":
