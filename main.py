@@ -148,7 +148,10 @@ setup()
 with connect() as db:
     db.execute("CREATE TABLE IF NOT EXISTS app_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('min_withdrawal','2000') ON CONFLICT(setting_key) DO NOTHING")
-    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('challenge_referrals','10') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('challenge_referrals','5') ON CONFLICT(setting_key) DO NOTHING")
+    # Migrate the previous built-in default (10) to the agreed 5-invite requirement.
+    # Custom values set by the admin are preserved.
+    db.execute("UPDATE app_settings SET setting_value='5' WHERE setting_key='challenge_referrals' AND setting_value='10'")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('daily_bonus','5') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('game_reward','50') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_reward','100') ON CONFLICT(setting_key) DO NOTHING")
@@ -681,7 +684,6 @@ def start_question(user_id, chat_id, game):
     else:
         bot.send_message(chat_id, f"😀 <b>EMOJI DECODE</b>\n{progress}{starter_status}\n\n{q['question']}\n\nChoose the correct answer below to earn {get_game_reward()} Mystery Points.", parse_mode="HTML", reply_markup=markup)
 
-
 def challenge_unlocked(user_id):
     if is_admin(user_id):
         return True
@@ -689,7 +691,7 @@ def challenge_unlocked(user_id):
         return False
     with connect() as db:
         valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
-    return valid >= get_int_setting("challenge_referrals", 10, 0, 1000000)
+    return valid >= get_int_setting("challenge_referrals", 5, 0, 1000000)
 
 def challenge_status(user_id):
     with connect() as db:
@@ -699,20 +701,31 @@ def challenge_status(user_id):
 def challenge_menu_text(user_id):
     unlocked = challenge_unlocked(user_id)
     next_round, completed, earned = challenge_status(user_id)
+    with connect() as db:
+        valid = db.execute(
+            "SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1",
+            (user_id,)
+        ).fetchone()[0]
+    required = get_int_setting("challenge_referrals", 5, 0, 1000000)
     if completed:
         status = "🏆 CHALLENGE COMPLETED — one-time challenge used"
     elif unlocked:
         status = f"🔓 UNLOCKED — next round {next_round}/188"
     else:
-        with connect() as db:
-            valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
-        required = get_int_setting("challenge_referrals", 10, 0, 1000000)
-        status = f"🔒 LOCKED — {valid}/{required} valid referrals"
-    return ("🎮 <b>MYSTERY CHALLENGE 188</b>\n━━━━━━━━━━━━━━━━━━\n"
-            "188 multiple-choice rounds • One-time challenge\n"
-            "Correct answer: random 1–5 MP • Wrong answer: 0 MP\n\n"
-            f"{status}\n⭐ Earned in this challenge: <b>{earned} MP</b>\n\n"
-            "Rewards are random per correct answer. Average expected reward is 1.8 MP per correct answer.")
+        status = (
+            f"🔒 <b>LOCKED</b>\n"
+            f"Valid invites: <b>{valid}/{required}</b>\n"
+            f"{progress_bar(valid, required)}\n"
+            f"Only <b>{max(0, required-valid)}</b> more valid invite(s) needed to unlock."
+        )
+    return (
+        "🎮 <b>MYSTERY CHALLENGE 188</b>\n━━━━━━━━━━━━━━━━━━\n"
+        "188 multiple-choice rounds • One-time challenge\n"
+        "Correct answer: random 1–5 MP • Wrong answer: 0 MP\n\n"
+        f"{status}\n⭐ Earned in this challenge: <b>{earned} MP</b>\n\n"
+        "Rewards are random per correct answer. Average expected reward is 1.8 MP per correct answer."
+    )
+
 
 def challenge_menu_keyboard(user_id):
     kb = InlineKeyboardMarkup(row_width=1)
@@ -720,8 +733,11 @@ def challenge_menu_keyboard(user_id):
         next_round, completed, _ = challenge_status(user_id)
         if not completed:
             kb.add(InlineKeyboardButton("▶️ CONTINUE CHALLENGE", callback_data="m188:continue"))
+    else:
+        kb.add(InlineKeyboardButton("📨 INVITE FRIENDS", callback_data="refer"))
     kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
     return kb
+
 
 def send_challenge_round(user_id, chat_id):
     ensure_user(user_id)
@@ -793,9 +809,11 @@ def starter_progress(user_id):
     return min(completed, total), total
 
 
-def progress_bar(done, total, width=10):
+def progress_bar(done, total, width=5):
+    """Compact five-segment progress bar."""
     total = max(1, int(total))
-    filled = min(width, int((done / total) * width))
+    width = 5
+    filled = min(width, int((max(0, int(done)) / total) * width))
     return "🟩" * filled + "⬜" * (width - filled)
 
 
@@ -811,24 +829,14 @@ def referral_counts(user_id):
 
 def welcome_text(user_id):
     points = get_user(user_id)
-    _, _, valid, remaining, required = referral_counts(user_id)
-    referral_progress = (
-        f"👥 <b>YOUR REFERRAL PROGRESS</b>\n"
-        f"<b>{valid}/{required}</b> valid invites\n"
-        f"{progress_bar(valid, required)}\n"
-        + (f"Only <b>{remaining}</b> more valid invite(s) to unlock Mystery Challenge 188!\n\n"
-           if remaining else "🎉 <b>Mystery Challenge 188 is unlocked!</b>\n\n")
-    )
     return (
         "🎁 <b>WELCOME TO MYSTERYBOX 188!</b>\n"
         "Play games, earn Mystery Points, and enjoy rewards.\n\n"
         f"⭐ <b>YOUR BALANCE:</b> {points:,} MP\n"
         f"💵 <b>CASH VALUE:</b> ₱{cash_value(points):,.2f}\n\n"
-        + referral_progress +
         "🎯 <b>PLAY • EARN • REDEEM</b>\n"
         "Choose an option below to continue."
     )
-
 
 def wallet_text(user_id):
     points = get_user(user_id)
@@ -890,8 +898,8 @@ def referral_text(user_id):
     return (
         "👥 <b>REFER & EARN</b>\n"
         f"🎁 Earn <b>+{get_referral_reward()} MP</b> for every valid referral.\n\n"
-        + progress_message +
-        "📊 <b>REFERRAL COUNTER</b>\n"
+        + progress_message
+        + "📊 <b>REFERRAL COUNTER</b>\n"
         f"👥 Total Invited: <b>{total}</b>\n"
         f"⏳ Pending Referrals: <b>{pending}</b>\n"
         f"✅ Valid Referrals: <b>{valid}</b>\n"
@@ -922,7 +930,6 @@ def referral_share_keyboard(user_id):
     kb.add(InlineKeyboardButton("📤 INVITE FRIENDS", url=share_url))
     kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
     return kb
-
 
 
 def award_referral_if_qualified(invited_user_id):
@@ -1372,7 +1379,7 @@ def callbacks(call):
             parse_mode="HTML"
         )
     elif data == "admin:set_referrals":
-        current = get_int_setting("challenge_referrals", 10, 0, 1000000)
+        current = get_int_setting("challenge_referrals", 5, 0, 1000000)
         pending_actions[uid] = {"step": "set_challenge_referrals"}
         bot.send_message(chat_id, f"🔐 <b>CHALLENGE UNLOCK REQUIREMENT</b>\nCurrent requirement: <b>{current}</b> valid referrals\n\nSend the new number of valid referrals (0 to 1,000,000). Send /cancel to stop.", parse_mode="HTML")
     elif data == "admin:set_daily_bonus":
@@ -1393,7 +1400,7 @@ def callbacks(call):
         bot.send_message(chat_id, f"⚙️ <b>SET MINIMUM WITHDRAWAL</b>\nCurrent limit: <b>{current_limit:,} MP</b> (₱{cash_value(current_limit):,.2f})\n\nSend the new minimum amount in whole MP. Example: 3000\nSend /cancel to cancel.", parse_mode="HTML")
     elif data == "admin:challenge_stats":
         with connect() as db:
-            unlocked = db.execute("SELECT COUNT(*) FROM users u WHERE (SELECT COUNT(*) FROM users r WHERE r.referred_by=u.user_id AND r.referral_rewarded=1)>=?", (get_int_setting("challenge_referrals", 10, 0, 1000000),)).fetchone()[0]
+            unlocked = db.execute("SELECT COUNT(*) FROM users u WHERE (SELECT COUNT(*) FROM users r WHERE r.referred_by=u.user_id AND r.referral_rewarded=1)>=?", (get_int_setting("challenge_referrals", 5, 0, 1000000),)).fetchone()[0]
             started = db.execute("SELECT COUNT(*) FROM mystery188_progress").fetchone()[0]
             completed = db.execute("SELECT COUNT(*) FROM mystery188_progress WHERE completed=TRUE").fetchone()[0]
             earned = db.execute("SELECT COALESCE(SUM(total_earned),0) FROM mystery188_progress").fetchone()[0]
