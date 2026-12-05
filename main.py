@@ -27,7 +27,7 @@ if not DATABASE_URL:
 if ADMIN_ID == 0:
     raise ValueError("Missing or invalid ADMIN_ID environment variable")
 
-bot = telebot.TeleBot(TOKEN)
+bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=8)
 
 POINTS_PER_CORRECT = 50
 POINTS_PER_PESO = 2
@@ -44,9 +44,10 @@ from psycopg_pool import ConnectionPool
 
 DB_POOL = ConnectionPool(
     conninfo=DATABASE_URL,
-    min_size=1,
-    max_size=5,
+    min_size=2,
+    max_size=8,
     kwargs={"sslmode": "require"},
+    timeout=10,
     open=True,
 )
 
@@ -193,15 +194,33 @@ with connect() as db:
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_referral_rewards_inviter ON referral_rewards(inviter_id, created_at DESC)")
 
+# Short-lived settings cache avoids repeating identical Supabase reads on every tap.
+# Admin changes update the cache immediately; other workers refresh within 3 seconds.
+_SETTINGS_CACHE = {}
+_SETTINGS_CACHE_LOCK = threading.Lock()
+_SETTINGS_CACHE_TTL = 3.0
+
+
 def get_setting(key, default):
+    now = time.monotonic()
+    with _SETTINGS_CACHE_LOCK:
+        cached = _SETTINGS_CACHE.get(key)
+        if cached and now - cached[0] < _SETTINGS_CACHE_TTL:
+            return cached[1]
     with connect() as db:
         row = db.execute("SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
-    return row[0] if row else str(default)
+    value = row[0] if row else str(default)
+    with _SETTINGS_CACHE_LOCK:
+        _SETTINGS_CACHE[key] = (time.monotonic(), value)
+    return value
 
 
 def set_setting(key, value):
+    value = str(value)
     with connect() as db:
-        db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value", (key, str(value)))
+        db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value", (key, value))
+    with _SETTINGS_CACHE_LOCK:
+        _SETTINGS_CACHE[key] = (time.monotonic(), value)
 
 
 def get_int_setting(key, default, minimum=0, maximum=100000000):
@@ -219,10 +238,8 @@ def update_telegram_profile(user):
 
 
 def get_min_withdrawal():
-    with connect() as db:
-        row = db.execute("SELECT setting_value FROM app_settings WHERE setting_key='min_withdrawal'").fetchone()
     try:
-        return max(1, int(row[0])) if row else MIN_WITHDRAWAL
+        return max(1, int(get_setting("min_withdrawal", MIN_WITHDRAWAL)))
     except (TypeError, ValueError):
         return MIN_WITHDRAWAL
 
@@ -885,8 +902,22 @@ def profile_text(user_id, first_name="", username=""):
     )
 
 
+_BOT_USERNAME = None
+_BOT_USERNAME_LOCK = threading.Lock()
+
+
+def get_bot_username():
+    global _BOT_USERNAME
+    if _BOT_USERNAME:
+        return _BOT_USERNAME
+    with _BOT_USERNAME_LOCK:
+        if not _BOT_USERNAME:
+            _BOT_USERNAME = bot.get_me().username
+    return _BOT_USERNAME
+
+
 def referral_text(user_id):
-    username = bot.get_me().username
+    username = get_bot_username()
     link = f"https://t.me/{username}?start={user_id}"
     total, pending, valid, remaining, required = referral_counts(user_id)
     progress_message = (
@@ -917,7 +948,7 @@ def referral_text(user_id):
 
 
 def referral_share_keyboard(user_id):
-    username = bot.get_me().username
+    username = get_bot_username()
     link = f"https://t.me/{username}?start={user_id}"
     share_text = (
         "🎁 Join me on MysteryBox 188!\n"
@@ -1225,7 +1256,6 @@ def callbacks(call):
     except Exception:
         pass
     uid = call.from_user.id
-    update_telegram_profile(call.from_user)
     chat_id = call.message.chat.id
     data = call.data
 
@@ -1311,7 +1341,6 @@ def callbacks(call):
     elif data == "wallet":
         bot.send_message(chat_id, wallet_text(uid), parse_mode="HTML")
     elif data == "profile":
-        update_telegram_profile(call.from_user)
         show_page(
             call,
             profile_text(uid, call.from_user.first_name, call.from_user.username),
