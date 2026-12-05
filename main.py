@@ -4,6 +4,11 @@ import psycopg
 import random
 import re
 import html
+import csv
+import io
+import json
+import time
+import threading
 from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 import telebot
@@ -85,7 +90,11 @@ def setup():
                 points BIGINT NOT NULL DEFAULT 0,
                 referred_by BIGINT DEFAULT NULL,
                 daily_claim_date TEXT,
-                referral_rewarded INTEGER NOT NULL DEFAULT 0
+                referral_rewarded INTEGER NOT NULL DEFAULT 0,
+                username TEXT,
+                first_name TEXT,
+                last_name TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
         db.execute("""
@@ -113,6 +122,22 @@ def setup():
                 reason TEXT DEFAULT ''
             )
         """)
+        # Safe additive migrations for existing installations.
+        # Add every column used by current handlers to older installations.
+        db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT")
+        db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim_date TEXT")
+        db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded INTEGER NOT NULL DEFAULT 0")
+        db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
+        db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name TEXT")
+        db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name TEXT")
+        db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP")
+        db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Pending'")
+        db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS payout_details TEXT DEFAULT ''")
+        db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP")
+        db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ")
+        db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ")
+        db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS admin_note TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_user_status ON withdrawals(user_id, status)")
 
@@ -123,6 +148,11 @@ setup()
 with connect() as db:
     db.execute("CREATE TABLE IF NOT EXISTS app_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('min_withdrawal','2000') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('challenge_referrals','10') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('daily_bonus','5') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('game_reward','50') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_reward','100') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('challenge_enabled','1') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("""CREATE TABLE IF NOT EXISTS mystery188_progress (
         user_id BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
         next_round INTEGER NOT NULL DEFAULT 1,
@@ -140,6 +170,48 @@ with connect() as db:
         answered_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY(user_id, round_id)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS broadcast_jobs (
+        id BIGSERIAL PRIMARY KEY, created_by BIGINT NOT NULL, payload JSONB NOT NULL,
+        recipients BIGINT[] NOT NULL, next_index INTEGER NOT NULL DEFAULT 0,
+        sent INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'Queued', created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    )""")
+    db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ")
+    db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS admin_note TEXT")
+    db.execute("""CREATE TABLE IF NOT EXISTS referral_rewards (
+        id BIGSERIAL PRIMARY KEY,
+        inviter_id BIGINT NOT NULL,
+        invitee_id BIGINT NOT NULL UNIQUE,
+        points BIGINT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_referral_rewards_inviter ON referral_rewards(inviter_id, created_at DESC)")
+
+def get_setting(key, default):
+    with connect() as db:
+        row = db.execute("SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
+    return row[0] if row else str(default)
+
+
+def set_setting(key, value):
+    with connect() as db:
+        db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value", (key, str(value)))
+
+
+def get_int_setting(key, default, minimum=0, maximum=100000000):
+    try:
+        return max(minimum, min(maximum, int(get_setting(key, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def update_telegram_profile(user):
+    if not user:
+        return
+    with connect() as db:
+        db.execute("INSERT INTO users(user_id,username,first_name,last_name) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name, last_name=EXCLUDED.last_name", (user.id, user.username, user.first_name, user.last_name))
+
 
 def get_min_withdrawal():
     with connect() as db:
@@ -148,6 +220,14 @@ def get_min_withdrawal():
         return max(1, int(row[0])) if row else MIN_WITHDRAWAL
     except (TypeError, ValueError):
         return MIN_WITHDRAWAL
+
+
+def get_game_reward():
+    return get_int_setting("game_reward", POINTS_PER_CORRECT, 0, 100000000)
+
+
+def get_referral_reward():
+    return get_int_setting("referral_reward", REFERRAL_REWARD, 0, 100000000)
 
 
 def get_user(user_id):
@@ -333,6 +413,9 @@ MYSTERY188_QUESTIONS = build_mystery188_questions()
 active_questions = {}
 pending_actions = {}  # in-memory conversation steps; pending withdrawals themselves are in SQLite
 broadcast_drafts = {}
+# One mailing worker per job in this process; queued resume workers wait for the prior worker to exit.
+_broadcast_worker_locks = {}
+_broadcast_worker_locks_guard = threading.Lock()
 
 # ---------------- MENUS ----------------
 
@@ -404,8 +487,15 @@ def admin_menu():
         InlineKeyboardButton("🏦 Withdrawals", callback_data="admin:withdrawals:0"),
         InlineKeyboardButton("📊 Statistics", callback_data="admin:stats"),
         InlineKeyboardButton("⚙️ Withdrawal Limit", callback_data="admin:set_withdrawal"),
+        InlineKeyboardButton("🔐 Challenge Referrals", callback_data="admin:set_referrals"),
+        InlineKeyboardButton("🎁 Daily Bonus", callback_data="admin:set_daily_bonus"),
+        InlineKeyboardButton("⭐ Game Reward", callback_data="admin:set_game_reward"),
+        InlineKeyboardButton("👥 Referral Reward", callback_data="admin:set_referral_reward"),
         InlineKeyboardButton("🎮 Challenge Stats", callback_data="admin:challenge_stats"),
         InlineKeyboardButton("📣 Broadcast", callback_data="admin:broadcast"),
+        InlineKeyboardButton("👥 Referral Report", callback_data="admin:referrals"),
+        InlineKeyboardButton("📤 Export Users CSV", callback_data="admin:export_users"),
+        InlineKeyboardButton("🔛 Challenge On/Off", callback_data="admin:toggle_challenge"),
         InlineKeyboardButton("📖 Admin Help", callback_data="admin:help")
     )
     return kb
@@ -417,6 +507,107 @@ def withdrawal_buttons(wid):
         InlineKeyboardButton("❌ Reject", callback_data=f"wd:reject:{wid}")
     )
     return kb
+
+def approved_withdrawal_buttons(wid):
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("💸 Mark as Paid", callback_data=f"wd:paid:{wid}"))
+    return kb
+
+
+def _run_broadcast_job_locked(job_id, admin_chat_id):
+    """Run one persisted mailing job. Cursor advances even if pause is clicked mid-send."""
+    while True:
+        with connect() as db:
+            row = db.execute(
+                "SELECT payload,recipients,next_index,sent,failed,status FROM broadcast_jobs WHERE id=?",
+                (job_id,)
+            ).fetchone()
+        if not row:
+            return
+        payload, recipients, index, sent, failed, status = row
+        if status in ("Paused", "Stopped", "Completed", "Failed"):
+            return
+        if index >= len(recipients):
+            with connect() as db:
+                db.execute(
+                    "UPDATE broadcast_jobs SET status='Completed',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='Running'",
+                    (job_id,)
+                )
+            try:
+                bot.send_message(admin_chat_id, f"✅ Mailing #{job_id} completed. Sent: {sent}; failed: {failed}; total: {len(recipients)}")
+            except Exception:
+                pass
+            return
+
+        recipient = recipients[index]
+        succeeded = False
+        try:
+            draft = payload if isinstance(payload, dict) else json.loads(payload)
+            if not isinstance(draft, dict) or draft.get("type") not in ("photo", "text"):
+                raise ValueError("Invalid persisted broadcast payload")
+            if draft["type"] == "photo" and not draft.get("file_id"):
+                raise ValueError("Photo broadcast is missing its Telegram file_id")
+            if draft["type"] == "text" and not draft.get("text"):
+                raise ValueError("Text broadcast is empty")
+        except Exception:
+            with connect() as db:
+                db.execute(
+                    "UPDATE broadcast_jobs SET status='Failed',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (job_id,)
+                )
+            try:
+                bot.send_message(admin_chat_id, f"❌ Mailing #{job_id} stopped: saved announcement data is invalid.")
+            except Exception:
+                pass
+            return
+        # Retry Telegram flood-control responses instead of counting them as failed.
+        for attempt in range(4):
+            try:
+                if draft.get("type") == "photo":
+                    bot.send_photo(recipient, draft["file_id"], caption=draft.get("caption") or None)
+                else:
+                    bot.send_message(recipient, draft["text"])
+                succeeded = True
+                break
+            except Exception as exc:
+                retry_after = getattr(exc, "retry_after", None)
+                if retry_after is None:
+                    retry_after = getattr(getattr(exc, "result", None), "retry_after", None)
+                if retry_after is None:
+                    result_json = getattr(exc, "result_json", None)
+                    if isinstance(result_json, dict):
+                        retry_after = (result_json.get("parameters") or {}).get("retry_after")
+                if retry_after and attempt < 3:
+                    time.sleep(min(max(float(retry_after), 1), 60))
+                    continue
+                # Permanent errors (blocked/deactivated user, invalid media, etc.)
+                # are counted as failed and the job continues.
+                succeeded = False
+                break
+
+        # Persist the attempted recipient after the Telegram API result. If a process
+        # crashes after Telegram accepts a message but before this write commits, the
+        # outcome is inherently ambiguous and that one recipient may be retried.
+        with connect() as db:
+            db.execute(
+                "UPDATE broadcast_jobs SET next_index=?,sent=sent+?,failed=failed+?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND next_index=?",
+                (index + 1, 1 if succeeded else 0, 0 if succeeded else 1, job_id, index)
+            )
+        if (index + 1) % 100 == 0:
+            try:
+                bot.send_message(admin_chat_id, f"📣 Mailing #{job_id}: {index + 1}/{len(recipients)} processed")
+            except Exception:
+                pass
+        time.sleep(0.05)
+
+
+def run_broadcast_job(job_id, admin_chat_id):
+    """Serialize workers for this job; a resume worker waits for any exiting worker."""
+    with _broadcast_worker_locks_guard:
+        lock = _broadcast_worker_locks.setdefault(job_id, threading.Lock())
+    with lock:
+        _run_broadcast_job_locked(job_id, admin_chat_id)
+
 
 def broadcast_confirm_buttons():
     kb = InlineKeyboardMarkup(row_width=2)
@@ -457,16 +648,18 @@ def start_question(user_id, chat_id, game):
     progress = f"Question {len(done)+1}/{total}"
     markup = answer_menu(q["options"], game, q["id"])
     if game == "picture":
-        bot.send_photo(chat_id, q["photo"], caption=f"🖼️ <b>MYSTERY PICTURE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn 50 Mystery Points.", parse_mode="HTML", reply_markup=markup)
+        bot.send_photo(chat_id, q["photo"], caption=f"🖼️ <b>MYSTERY PICTURE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn {get_game_reward()} Mystery Points.", parse_mode="HTML", reply_markup=markup)
     else:
-        bot.send_message(chat_id, f"😀 <b>EMOJI DECODE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn 50 Mystery Points.", parse_mode="HTML", reply_markup=markup)
+        bot.send_message(chat_id, f"😀 <b>EMOJI DECODE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn {get_game_reward()} Mystery Points.", parse_mode="HTML", reply_markup=markup)
 
 def challenge_unlocked(user_id):
     if is_admin(user_id):
         return True
+    if get_setting("challenge_enabled", "1") != "1":
+        return False
     with connect() as db:
         valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
-    return valid >= 10
+    return valid >= get_int_setting("challenge_referrals", 10, 0, 1000000)
 
 def challenge_status(user_id):
     with connect() as db:
@@ -483,7 +676,8 @@ def challenge_menu_text(user_id):
     else:
         with connect() as db:
             valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
-        status = f"🔒 LOCKED — {valid}/10 valid referrals"
+        required = get_int_setting("challenge_referrals", 10, 0, 1000000)
+        status = f"🔒 LOCKED — {valid}/{required} valid referrals"
     return ("🎮 <b>MYSTERY CHALLENGE 188</b>\n━━━━━━━━━━━━━━━━━━\n"
             "188 multiple-choice rounds • One-time challenge\n"
             "Correct answer: random 1–5 MP • Wrong answer: 0 MP\n\n"
@@ -590,6 +784,10 @@ def profile_text(user_id, first_name="", username=""):
         total_referrals = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (user_id,)).fetchone()[0]
         valid_referrals = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
         pending_referrals = total_referrals - valid_referrals
+        recorded_referral_earnings = db.execute(
+            "SELECT COALESCE(SUM(points),0) FROM referral_rewards WHERE inviter_id=?",
+            (user_id,)
+        ).fetchone()[0]
     display_name = html.escape(first_name or "Player")
     display_username = f"@{html.escape(username)}" if username else "Not set"
     return (
@@ -608,7 +806,7 @@ def profile_text(user_id, first_name="", username=""):
         f"Total Referrals: <b>{total_referrals}</b>\n"
         f"⏳ Pending Referrals: <b>{pending_referrals}</b>\n"
         f"✅ Valid Referrals: <b>{valid_referrals}</b>\n"
-        f"🎁 Referral Earnings: <b>{valid_referrals * REFERRAL_REWARD:,} MP</b>"
+        f"🎁 Recorded Referral Earnings: <b>{recorded_referral_earnings:,} MP</b>"
     )
 
 
@@ -617,11 +815,11 @@ def referral_text(user_id):
     link = f"https://t.me/{username}?start={user_id}"
     return (
         "👥 <b>REFER & EARN</b>\n"
-        f"🎁 Earn <b>+{REFERRAL_REWARD} MP</b> for every valid referral.\n\n"
+        f"🎁 Earn <b>+{get_referral_reward()} MP</b> for every valid referral.\n\n"
         "<b>How it works</b>\n"
         "1. Invite a new friend using your link.\n"
         "2. They must complete all 15 questions (10 Picture + 5 Emoji).\n"
-        "3. You receive 100 MP automatically.\n\n"
+        f"3. You receive {get_referral_reward()} MP automatically.\n\n"
         "✅ Wrong answers count.\n"
         "⏳ Reward is pending until all 15 are completed.\n\n"
         "🔗 <b>YOUR REFERRAL LINK</b>\n"
@@ -641,31 +839,45 @@ def referral_share_keyboard(user_id):
 
 
 def award_referral_if_qualified(invited_user_id):
-    """Credit inviter exactly once after all 15 unique questions are completed."""
-    inviter_id = None
+    """Credit inviter once after all 15 unique starter questions; record the exact reward."""
+    reward_amount = get_referral_reward()
     with connect() as db:
-        completed = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=?", (invited_user_id,)).fetchone()[0]
+        completed = db.execute(
+            "SELECT COUNT(*) FROM completed_questions WHERE user_id=?",
+            (invited_user_id,)
+        ).fetchone()[0]
         if completed < sum(len(items) for items in QUESTIONS.values()):
             return False
-        row = db.execute("SELECT referred_by, referral_rewarded FROM users WHERE user_id=?", (invited_user_id,)).fetchone()
-        if not row or not row[0] or row[1]:
-            return False
-        inviter_id = row[0]
+
+        # Only mark valid if the inviter still exists. RETURNING makes the
+        # one-time transition and reward ledger part of the same transaction.
         cur = db.execute(
-            "UPDATE users SET referral_rewarded=1 WHERE user_id=? AND referral_rewarded=0 AND referred_by=?",
-            (invited_user_id, inviter_id)
+            "UPDATE users AS invitee SET referral_rewarded=1 "
+            "WHERE invitee.user_id=? AND invitee.referral_rewarded=0 "
+            "AND invitee.referred_by IS NOT NULL "
+            "AND EXISTS (SELECT 1 FROM users inviter WHERE inviter.user_id=invitee.referred_by) "
+            "RETURNING invitee.referred_by",
+            (invited_user_id,)
         )
-        if cur.rowcount != 1:
+        awarded = cur.fetchone()
+        if not awarded:
             return False
-        db.execute("UPDATE users SET points=points+? WHERE user_id=?", (REFERRAL_REWARD, inviter_id))
+        inviter_id = awarded[0]
+        db.execute(
+            "INSERT INTO referral_rewards(inviter_id,invitee_id,points) VALUES(?,?,?) "
+            "ON CONFLICT(invitee_id) DO NOTHING",
+            (inviter_id, invited_user_id, reward_amount)
+        )
+        db.execute("UPDATE users SET points=points+? WHERE user_id=?", (reward_amount, inviter_id))
         balance_row = db.execute("SELECT points FROM users WHERE user_id=?", (inviter_id,)).fetchone()
         balance = balance_row[0] if balance_row else 0
+
     try:
         bot.send_message(
             inviter_id,
             "🎉 <b>REFERRAL REWARD RECEIVED!</b>\n━━━━━━━━━━━━━━━━━━\n"
             "Your invited friend has successfully completed all 15 game questions.\n\n"
-            f"⭐ You received <b>+{REFERRAL_REWARD} Mystery Points</b>!\n"
+            f"⭐ You received <b>+{reward_amount} Mystery Points</b>!\n"
             f"💰 New wallet balance: <b>{balance:,} MP</b>\n\n"
             "Thank you for inviting friends to MysteryBox 188!",
             parse_mode="HTML"
@@ -695,7 +907,7 @@ def capture_welcome_animation(message):
 def start(message):
     uid = message.from_user.id
     args = message.text.split()
-    referrer = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+    referrer = int(args[1]) if len(args) > 1 and args[1].isdigit() and len(args[1]) <= 18 else None
     with connect() as db:
         existing = db.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone()
         if existing is None:
@@ -705,8 +917,14 @@ def start(message):
                 if inviter:
                     valid_referrer = referrer
             db.execute(
-                "INSERT INTO users(user_id, points, referred_by, referral_rewarded) VALUES(?,0,?,0)",
-                (uid, valid_referrer)
+                "INSERT INTO users(user_id, points, referred_by, referral_rewarded, username, first_name, last_name) "
+                "VALUES(?,0,?,0,?,?,?) ON CONFLICT(user_id) DO NOTHING",
+                (uid, valid_referrer, message.from_user.username, message.from_user.first_name, message.from_user.last_name)
+            )
+        else:
+            db.execute(
+                "UPDATE users SET username=?,first_name=?,last_name=? WHERE user_id=?",
+                (message.from_user.username, message.from_user.first_name, message.from_user.last_name, uid)
             )
     if is_banned(uid):
         bot.send_message(message.chat.id, "⛔ Your account is restricted. Please contact support.")
@@ -727,6 +945,21 @@ def admin_command(message):
     if not is_admin(message.from_user.id):
         return
     bot.send_message(message.chat.id, "🛡️ MYSTERYBOX 188 ADMIN PANEL", reply_markup=admin_menu())
+
+@bot.message_handler(commands=["withdrawals"])
+def withdrawals_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    with connect() as db:
+        rows = db.execute("SELECT id,user_id,points,status,created_at,paid_at FROM withdrawals ORDER BY id DESC LIMIT 30").fetchall()
+    if not rows:
+        bot.reply_to(message, "No withdrawal records yet.")
+        return
+    lines = ["🏦 WITHDRAWAL HISTORY (latest 30)"]
+    for wid, user_id, points, status, created, paid in rows:
+        lines.append(f"#{wid} | {user_id} | {points:,} MP | {status} | {created} | paid: {paid or '-'}")
+    bot.send_message(message.chat.id, "\n".join(lines))
+
 
 @bot.message_handler(commands=["wallet"])
 def wallet_command(message):
@@ -755,33 +988,42 @@ def send_users_page(chat_id, page):
     offset = page * limit
     with connect() as db:
         total = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        rows = db.execute("SELECT user_id, points FROM users ORDER BY user_id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        rows = db.execute("SELECT user_id, username, first_name, points, created_at FROM users ORDER BY user_id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
     text = f"👥 USERS — {total} total\n\n"
-    text += "\n".join(f"`{uid}` — {pts:,} points" for uid, pts in rows) if rows else "No users."
+    text += "\n".join(f"{html.escape((('@'+r[1]) if r[1] else (r[2] or 'Player')))}\n<code>{r[0]}</code> — {r[3]:,} MP" for r in rows) if rows else "No users."
     kb = InlineKeyboardMarkup(row_width=2)
     if page > 0:
         kb.add(InlineKeyboardButton("⬅️ Previous", callback_data=f"admin:users:{page-1}"))
     if offset + limit < total:
         kb.add(InlineKeyboardButton("Next ➡️", callback_data=f"admin:users:{page+1}"))
     kb.add(InlineKeyboardButton("🛡 Admin Menu", callback_data="admin:home"))
-    bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=kb)
+    bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
 
 @bot.message_handler(commands=["user"])
 def user_command(message):
     if not is_admin(message.from_user.id):
         return
-    parts = message.text.split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        bot.reply_to(message, "Usage: /user TELEGRAM_ID")
+    parts = message.text.split(maxsplit=1)
+    if len(parts) != 2:
+        bot.reply_to(message, "Usage: /user TELEGRAM_ID or /user username")
         return
-    uid = int(parts[1])
+    query = parts[1].strip().lstrip("@")
     with connect() as db:
-        row = db.execute("SELECT points, referred_by FROM users WHERE user_id=?", (uid,)).fetchone()
-        ban = db.execute("SELECT reason FROM banned_users WHERE user_id=?", (uid,)).fetchone()
+        if query.isdigit():
+            row = db.execute("SELECT user_id,points,referred_by,username,first_name,last_name,created_at FROM users WHERE user_id=?", (int(query),)).fetchone()
+        else:
+            row = db.execute("SELECT user_id,points,referred_by,username,first_name,last_name,created_at FROM users WHERE LOWER(username)=LOWER(?)", (query,)).fetchone()
+        ban = db.execute("SELECT reason FROM banned_users WHERE user_id=?", (row[0],)).fetchone() if row else None
+        referrals = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (row[0],)).fetchone()[0] if row else 0
+        valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (row[0],)).fetchone()[0] if row else 0
+        games = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=?", (row[0],)).fetchone()[0] if row else 0
     if not row:
-        bot.reply_to(message, "User not found.")
+        bot.reply_to(message, "User not found. Username is available only after the user has interacted with the bot.")
         return
-    bot.send_message(message.chat.id, f"👤 User: {uid}\n⭐ Balance: {row[0]:,}\n👥 Referred by: {row[1]}\n🚫 Banned: {'Yes' if ban else 'No'}", reply_markup=user_buttons(uid))
+    uid, points, referred_by, username, first_name, last_name, joined = row
+    name = html.escape(" ".join(x for x in [first_name, last_name] if x) or "Not available")
+    uname = "@" + html.escape(username) if username else "Not available"
+    bot.send_message(message.chat.id, f"👤 <b>USER DETAILS</b>\nName: {name}\nUsername: {uname}\nID: <code>{uid}</code>\nBalance: <b>{points:,} MP</b>\nReferred by: {referred_by or 'None'}\nReferrals: {referrals} ({valid} valid)\nQuestions completed: {games}\nJoined: {joined}\nBanned: {'Yes' if ban else 'No'}", parse_mode="HTML", reply_markup=user_buttons(uid))
 
 def parse_admin_amount(message, command):
     if not is_admin(message.from_user.id):
@@ -791,8 +1033,8 @@ def parse_admin_amount(message, command):
         bot.reply_to(message, f"Usage: /{command} USER_ID AMOUNT")
         return
     uid, amount = int(parts[1]), int(parts[2])
-    if amount <= 0:
-        bot.reply_to(message, "Amount must be greater than zero.")
+    if amount <= 0 or amount > 1_000_000_000:
+        bot.reply_to(message, "Amount must be between 1 and 1,000,000,000 points.")
         return
     with connect() as db:
         exists = db.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone()
@@ -842,21 +1084,27 @@ def unban_command(message):
 
 @bot.message_handler(commands=["deleteuser"])
 def deleteuser_command(message):
-    if not is_admin(message.from_user.id): return
+    if not is_admin(message.from_user.id):
+        return
     parts = message.text.split()
     if len(parts) != 2 or not parts[1].isdigit():
-        bot.reply_to(message, "Usage: /deleteuser USER_ID"); return
+        bot.reply_to(message, "Usage: /deleteuser USER_ID")
+        return
     uid = int(parts[1])
     if uid == ADMIN_ID:
-        bot.reply_to(message, "You cannot delete the admin account."); return
-    with connect() as db:
-        pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (uid,)).fetchone()
-        if pending:
-            bot.reply_to(message, "This user has a pending withdrawal. Process it before deleting the account."); return
-        db.execute("DELETE FROM completed_questions WHERE user_id=?", (uid,))
-        db.execute("DELETE FROM banned_users WHERE user_id=?", (uid,))
-        db.execute("DELETE FROM users WHERE user_id=?", (uid,))
-    bot.reply_to(message, f"🗑 User {uid} deleted. Historical withdrawal records are retained.")
+        bot.reply_to(message, "You cannot delete the admin account.")
+        return
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("⚠️ Confirm Delete", callback_data=f"admin:deleteconfirm:{uid}"),
+        InlineKeyboardButton("Cancel", callback_data="admin:home")
+    )
+    bot.reply_to(
+        message,
+        f"This permanently deletes user {uid} and their game progress. "
+        "Withdrawal history is retained. Continue?",
+        reply_markup=kb
+    )
 
 # ---------------- WITHDRAWAL FLOW ----------------
 
@@ -868,10 +1116,11 @@ def callbacks(call):
     except Exception:
         pass
     uid = call.from_user.id
+    update_telegram_profile(call.from_user)
     chat_id = call.message.chat.id
     data = call.data
 
-    if data.startswith("admin:") or data.startswith("wd:") or data.startswith("broadcast:"):
+    if data.startswith("admin:") or data.startswith("wd:") or data.startswith("broadcast:") or data.startswith("mail:"):
         if not is_admin(uid):
 
             return
@@ -887,7 +1136,7 @@ def callbacks(call):
             call,
             "🎮 <b>MYSTERY GAMES</b>\n━━━━━━━━━━━━━━━━━━\n"
             "Choose a game to begin.\n\n"
-            "⭐ Correct answer: <b>+50 MP</b>\n"
+            f"⭐ Correct answer: <b>+{get_game_reward()} MP</b>\n"
             "📌 Each question can only be completed once.\n"
             "🎯 Complete all 15 questions to finish both games.",
             games_kb
@@ -922,13 +1171,13 @@ def callbacks(call):
 
                 return
             if correct:
-                db.execute("UPDATE users SET points=points+? WHERE user_id=?", (POINTS_PER_CORRECT, uid))
+                db.execute("UPDATE users SET points=points+? WHERE user_id=?", (get_game_reward(), uid))
         active_questions.pop(uid, None)
         referral_rewarded = award_referral_if_qualified(uid)
 
         done = len(completed_ids(uid, game))
         total = len(QUESTIONS[game])
-        result = ("🎉 <b>WELL DONE! CORRECT ANSWER</b>\n\n⭐ <b>+50 Mystery Points</b> added to your wallet!" if correct
+        result = (f"🎉 <b>WELL DONE! CORRECT ANSWER</b>\n\n⭐ <b>+{get_game_reward()} Mystery Points</b> added to your wallet!" if correct
                   else f"❌ <b>NOT QUITE!</b>\n\nCorrect answer: <b>{q['options'][q['correct']]}</b>\nNo points were awarded this time.")
         balance = get_user(uid)
         result += f"\n\n📊 <b>GAME PROGRESS</b>\n{done}/{total} questions completed\n⭐ Wallet balance: {balance:,} MP"
@@ -947,6 +1196,7 @@ def callbacks(call):
     elif data == "wallet":
         bot.send_message(chat_id, wallet_text(uid), parse_mode="HTML")
     elif data == "profile":
+        update_telegram_profile(call.from_user)
         show_page(
             call,
             profile_text(uid, call.from_user.first_name, call.from_user.username),
@@ -966,20 +1216,21 @@ def callbacks(call):
             pending_actions[uid] = {"step": "amount"}
             bot.send_message(chat_id, f"🏦 WITHDRAWAL REQUEST\n\nAvailable balance: {points:,} points\nMinimum request: {get_min_withdrawal():,} points\n\nSend the amount of points you want to withdraw.\nSend /cancel to stop.")
     elif data == "daily":
+        daily_bonus = get_int_setting("daily_bonus", DAILY_BONUS, 0, 100000000)
         today = datetime.now(PH_TIMEZONE).date().isoformat()
         with connect() as db:
-            row = db.execute("SELECT daily_claim_date FROM users WHERE user_id=?", (uid,)).fetchone()
-            if row and row[0] == today:
-                already_claimed = True
-                balance = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()[0]
-            else:
-                already_claimed = False
-                db.execute("UPDATE users SET points=points+?, daily_claim_date=? WHERE user_id=?", (DAILY_BONUS, today, uid))
-                balance = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()[0]
+            cur = db.execute(
+                "UPDATE users SET points=points+?, daily_claim_date=? "
+                "WHERE user_id=? AND daily_claim_date IS DISTINCT FROM ?",
+                (daily_bonus, today, uid, today)
+            )
+            already_claimed = cur.rowcount != 1
+            balance_row = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()
+            balance = balance_row[0] if balance_row else 0
         if already_claimed:
-            bot.send_message(chat_id, f"🎁 <b>DAILY BONUS</b>\n\nYou have already claimed today's bonus.\nCome back tomorrow for another {DAILY_BONUS} Mystery Points!\n\n⭐ Current balance: <b>{balance:,} MP</b>", parse_mode="HTML", reply_markup=back_to_home_menu())
+            bot.send_message(chat_id, f"🎁 <b>DAILY BONUS</b>\n\nYou have already claimed today's bonus.\nCome back tomorrow for another {daily_bonus} Mystery Points!\n\n⭐ Current balance: <b>{balance:,} MP</b>", parse_mode="HTML", reply_markup=back_to_home_menu())
         else:
-            bot.send_message(chat_id, f"🎉 <b>DAILY BONUS CLAIMED!</b>\n\nYou received <b>+{DAILY_BONUS} Mystery Points</b>.\n\n⭐ New balance: <b>{balance:,} MP</b>\n💵 Cash value: <b>₱{cash_value(balance):,.2f}</b>\n\nCome back tomorrow for your next bonus!", parse_mode="HTML", reply_markup=back_to_home_menu())
+            bot.send_message(chat_id, f"🎉 <b>DAILY BONUS CLAIMED!</b>\n\nYou received <b>+{daily_bonus} Mystery Points</b>.\n\n⭐ New balance: <b>{balance:,} MP</b>\n💵 Cash value: <b>₱{cash_value(balance):,.2f}</b>\n\nCome back tomorrow for your next bonus!", parse_mode="HTML", reply_markup=back_to_home_menu())
     elif data == "promotions":
         bot.send_message(chat_id, "📢 <b>PROMOTIONS</b>\n\nNo promotions available right now. Stay tuned for upcoming rewards!", parse_mode="HTML")
     elif data == "support":
@@ -998,23 +1249,43 @@ def callbacks(call):
             bot.send_message(chat_id, "No pending withdrawals.")
         for wid, user_id, pts, details in rows:
             bot.send_message(chat_id, f"🏦 REQUEST #{wid}\nUser: {user_id}\nPoints: {pts:,}\nValue: ₱{pts/POINTS_PER_PESO:,.2f}\nPayout details: {details}", reply_markup=withdrawal_buttons(wid))
+        with connect() as db:
+            approved_rows = db.execute("SELECT id,user_id,points,payout_details FROM withdrawals WHERE status='Approved' ORDER BY id LIMIT 10").fetchall()
+        for wid, user_id, pts, details in approved_rows:
+            bot.send_message(chat_id, f"💸 APPROVED — REQUEST #{wid}\nUser: {user_id}\nPoints: {pts:,}\nValue: ₱{pts/POINTS_PER_PESO:,.2f}\nPayout: {details}", reply_markup=approved_withdrawal_buttons(wid))
     elif data == "admin:broadcast":
         pending_actions[uid] = {"step": "broadcast_message"}
         bot.send_message(
             chat_id,
             "📣 <b>ANNOUNCEMENT BROADCAST</b>\n\n"
-            "Send the announcement you want all registered users to receive.\n"
+            "Send a text message OR a photo with an optional caption.\n"
             "You will see a preview and must confirm before it is sent.\n\n"
             "Send /cancel to stop.",
             parse_mode="HTML"
         )
+    elif data == "admin:set_referrals":
+        current = get_int_setting("challenge_referrals", 10, 0, 1000000)
+        pending_actions[uid] = {"step": "set_challenge_referrals"}
+        bot.send_message(chat_id, f"🔐 <b>CHALLENGE UNLOCK REQUIREMENT</b>\nCurrent requirement: <b>{current}</b> valid referrals\n\nSend the new number of valid referrals (0 to 1,000,000). Send /cancel to stop.", parse_mode="HTML")
+    elif data == "admin:set_daily_bonus":
+        current = get_int_setting("daily_bonus", 5, 0, 100000000)
+        pending_actions[uid] = {"step": "set_daily_bonus"}
+        bot.send_message(chat_id, f"🎁 <b>DAILY BONUS SETTINGS</b>\nCurrent bonus: <b>{current} MP</b>\n\nSend the new daily bonus in MP (0 to 100,000,000). Send /cancel to stop.", parse_mode="HTML")
+    elif data == "admin:set_game_reward":
+        current = get_game_reward()
+        pending_actions[uid] = {"step":"set_game_reward"}
+        bot.send_message(chat_id, f"⭐ Current correct-answer reward: {current} MP\nSend the new reward (0 to 100,000,000 MP), or /cancel.")
+    elif data == "admin:set_referral_reward":
+        current = get_referral_reward()
+        pending_actions[uid] = {"step":"set_referral_reward"}
+        bot.send_message(chat_id, f"👥 Current valid-referral reward: {current} MP\nSend the new reward (0 to 100,000,000 MP), or /cancel.")
     elif data == "admin:set_withdrawal":
         current_limit = get_min_withdrawal()
         pending_actions[uid] = {"step":"set_withdrawal_limit"}
         bot.send_message(chat_id, f"⚙️ <b>SET MINIMUM WITHDRAWAL</b>\nCurrent limit: <b>{current_limit:,} MP</b> (₱{cash_value(current_limit):,.2f})\n\nSend the new minimum amount in whole MP. Example: 3000\nSend /cancel to cancel.", parse_mode="HTML")
     elif data == "admin:challenge_stats":
         with connect() as db:
-            unlocked = db.execute("SELECT COUNT(*) FROM users u WHERE (SELECT COUNT(*) FROM users r WHERE r.referred_by=u.user_id AND r.referral_rewarded=1)>=10").fetchone()[0]
+            unlocked = db.execute("SELECT COUNT(*) FROM users u WHERE (SELECT COUNT(*) FROM users r WHERE r.referred_by=u.user_id AND r.referral_rewarded=1)>=?", (get_int_setting("challenge_referrals", 10, 0, 1000000),)).fetchone()[0]
             started = db.execute("SELECT COUNT(*) FROM mystery188_progress").fetchone()[0]
             completed = db.execute("SELECT COUNT(*) FROM mystery188_progress WHERE completed=TRUE").fetchone()[0]
             earned = db.execute("SELECT COALESCE(SUM(total_earned),0) FROM mystery188_progress").fetchone()[0]
@@ -1025,9 +1296,10 @@ def callbacks(call):
             total_points = db.execute("SELECT COALESCE(SUM(points),0) FROM users").fetchone()[0]
             pending = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Pending'").fetchone()[0]
             approved = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Approved'").fetchone()[0]
-        bot.send_message(chat_id, f"📊 STATISTICS\n\nUsers: {users}\nPoints in wallets: {total_points:,}\nPending withdrawals: {pending}\nApproved withdrawals: {approved}")
+            paid = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Paid'").fetchone()[0]
+        bot.send_message(chat_id, f"📊 STATISTICS\n\nUsers: {users}\nPoints in wallets: {total_points:,}\nPending withdrawals: {pending}\nApproved (unpaid): {approved}\nPaid withdrawals: {paid}")
     elif data == "admin:help":
-        bot.send_message(chat_id, "ADMIN COMMANDS\n/admin — open panel\n/users — list users\n/user ID — view/manage user\n/addpoints ID AMOUNT\n/deductpoints ID AMOUNT\n/setpoints ID AMOUNT\n/ban ID [reason]\n/unban ID\n/deleteuser ID\nAdmin Panel → Withdrawal Limit / Challenge Stats")
+        bot.send_message(chat_id, "ADMIN COMMANDS\n/admin — open panel\n/users — list users\n/user ID — view/manage user\n/addpoints ID AMOUNT\n/deductpoints ID AMOUNT\n/setpoints ID AMOUNT\n/ban ID [reason]\n/unban ID\n/deleteuser ID\n/withdrawals — recent withdrawal history\nAdmin Panel → Referral Report / CSV Export / Challenge On-Off / settings. Approved withdrawals can be marked Paid.")
     elif data.startswith("admin:add100:") or data.startswith("admin:deduct100:"):
         action, target = data.split(":")[1], int(data.split(":")[2])
         with connect() as db:
@@ -1052,15 +1324,51 @@ def callbacks(call):
         if target == ADMIN_ID:
             bot.send_message(chat_id, "You cannot delete the admin account.")
         else:
+            kb = InlineKeyboardMarkup(row_width=2)
+            kb.add(InlineKeyboardButton("⚠️ Confirm Delete", callback_data=f"admin:deleteconfirm:{target}"), InlineKeyboardButton("Cancel", callback_data="admin:home"))
+            bot.send_message(chat_id, f"This permanently deletes user {target} and their game progress. Withdrawal history is retained. Continue?", reply_markup=kb)
+    elif data.startswith("admin:deleteconfirm:"):
+        target = int(data.split(":")[2])
+        if target == ADMIN_ID:
+            bot.send_message(chat_id, "You cannot delete the admin account.")
+        else:
             with connect() as db:
-                pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (target,)).fetchone()
+                pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status IN ('Pending','Approved')", (target,)).fetchone()
                 if pending:
-                    bot.send_message(chat_id, "Cannot delete: user has a pending withdrawal.")
+                    bot.send_message(chat_id, "Cannot delete: user has a pending or approved-but-unpaid withdrawal.")
                 else:
                     db.execute("DELETE FROM completed_questions WHERE user_id=?", (target,))
+                    db.execute("DELETE FROM mystery188_answers WHERE user_id=?", (target,))
+                    db.execute("DELETE FROM mystery188_progress WHERE user_id=?", (target,))
                     db.execute("DELETE FROM banned_users WHERE user_id=?", (target,))
                     db.execute("DELETE FROM users WHERE user_id=?", (target,))
                     bot.send_message(chat_id, f"User {target} deleted. Historical withdrawal records retained.")
+    elif data == "admin:referrals":
+        with connect() as db:
+            total = db.execute("SELECT COUNT(*) FROM users WHERE referred_by IS NOT NULL").fetchone()[0]
+            valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by IS NOT NULL AND referral_rewarded=1").fetchone()[0]
+            pending = total - valid
+            leaders = db.execute("SELECT u.user_id,COALESCE(u.username,u.first_name,'Player'),COUNT(r.user_id),COUNT(*) FILTER (WHERE r.referral_rewarded=1) FROM users u JOIN users r ON r.referred_by=u.user_id GROUP BY u.user_id,u.username,u.first_name ORDER BY COUNT(r.user_id) DESC LIMIT 10").fetchall()
+            recent = db.execute("SELECT rr.inviter_id,rr.invitee_id,rr.points,rr.created_at FROM referral_rewards rr ORDER BY rr.created_at DESC LIMIT 10").fetchall()
+        report = f"👥 <b>REFERRAL REPORT</b>\nTotal: {total}\nValid: {valid}\nPending: {pending}\n\n<b>Top inviters</b>\n"
+        report += "\n".join(f"{html.escape(str(name))} — {uid}: {alln} total / {validn} valid" for uid,name,alln,validn in leaders) or "No referrals yet."
+        report += "\n\n<b>Recent reward history</b>\n"
+        report += "\n".join(f"Inviter {inviter} ← Invitee {invitee}: +{points} MP ({created})" for inviter,invitee,points,created in recent) or "No reward history recorded yet."
+        bot.send_message(chat_id, report, parse_mode="HTML")
+    elif data == "admin:export_users":
+        with connect() as db:
+            rows = db.execute("SELECT u.user_id,u.username,u.first_name,u.last_name,u.points,u.referred_by,u.created_at,(SELECT COUNT(*) FROM users r WHERE r.referred_by=u.user_id),(SELECT COUNT(*) FROM users r WHERE r.referred_by=u.user_id AND r.referral_rewarded=1),(SELECT COUNT(*) FROM completed_questions q WHERE q.user_id=u.user_id),EXISTS(SELECT 1 FROM banned_users b WHERE b.user_id=u.user_id) FROM users u ORDER BY u.created_at").fetchall()
+        stream = io.StringIO()
+        writer = csv.writer(stream)
+        writer.writerow(["user_id","username","first_name","last_name","points","referred_by","joined_at","total_referrals","valid_referrals","questions_completed","banned"])
+        writer.writerows(rows)
+        data_file = io.BytesIO(stream.getvalue().encode("utf-8-sig"))
+        data_file.name = "mysterybox_users.csv"
+        bot.send_document(chat_id, data_file, caption=f"User export: {len(rows)} records")
+    elif data == "admin:toggle_challenge":
+        enabled = get_setting("challenge_enabled", "1") == "1"
+        set_setting("challenge_enabled", "0" if enabled else "1")
+        bot.send_message(chat_id, "Mystery Challenge is now " + ("DISABLED" if enabled else "ENABLED"))
     elif data == "broadcast:cancel":
         broadcast_drafts.pop(uid, None)
 
@@ -1068,50 +1376,77 @@ def callbacks(call):
     elif data == "broadcast:confirm":
         draft = broadcast_drafts.pop(uid, None)
         if not draft:
-
+            bot.send_message(chat_id, "No announcement draft found. Please create it again.")
             return
         with connect() as db:
-            recipients = [row[0] for row in db.execute(
-                "SELECT user_id FROM users WHERE user_id != ? ORDER BY user_id",
-                (ADMIN_ID,)
-            ).fetchall()]
-        sent = 0
-        failed = 0
-        for recipient_id in recipients:
-            try:
-                bot.send_message(recipient_id, draft)
-                sent += 1
-            except Exception:
-                failed += 1
-
+            recipients = [row[0] for row in db.execute("SELECT u.user_id FROM users u WHERE u.user_id != ? AND NOT EXISTS (SELECT 1 FROM banned_users b WHERE b.user_id=u.user_id) ORDER BY u.user_id", (ADMIN_ID,)).fetchall()]
+            cur = db.execute("INSERT INTO broadcast_jobs(created_by,payload,recipients,status) VALUES(?,?,?::jsonb,'Running') RETURNING id", (ADMIN_ID, json.dumps(draft), recipients))
+            job_id = cur.fetchone()[0]
         try:
             bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
         except Exception:
             pass
-        bot.send_message(
-            chat_id,
-            "📣 <b>BROADCAST COMPLETED</b>\n\n"
-            f"✅ Successfully sent: <b>{sent}</b>\n"
-            f"⚠️ Failed / unreachable: <b>{failed}</b>\n"
-            f"👥 Total recipients: <b>{len(recipients)}</b>",
-            parse_mode="HTML"
-        )
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(InlineKeyboardButton("⏸ Pause", callback_data=f"mail:pause:{job_id}"), InlineKeyboardButton("⏹ Stop", callback_data=f"mail:stop:{job_id}"))
+        bot.send_message(chat_id, f"📣 Mailing job #{job_id} started. Recipients: {len(recipients)}\nProgress will be reported here.", reply_markup=kb)
+        threading.Thread(target=run_broadcast_job, args=(job_id, chat_id), daemon=True).start()
+    elif data.startswith("mail:pause:") or data.startswith("mail:resume:") or data.startswith("mail:stop:"):
+        _, action, job_text = data.split(":")
+        job_id = int(job_text)
+        new_status = {"pause":"Paused", "resume":"Running", "stop":"Stopped"}[action]
+        with connect() as db:
+            cur = db.execute("UPDATE broadcast_jobs SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('Running','Paused','Queued')", (new_status, job_id))
+        bot.answer_callback_query(call.id, f"Mailing {new_status.lower()}.")
+        if action == "resume":
+            threading.Thread(target=run_broadcast_job, args=(job_id, chat_id), daemon=True).start()
+        if action == "pause":
+            kb = InlineKeyboardMarkup(row_width=2)
+            kb.add(InlineKeyboardButton("▶️ Resume", callback_data=f"mail:resume:{job_id}"), InlineKeyboardButton("⏹ Stop", callback_data=f"mail:stop:{job_id}"))
+            with connect() as db:
+                progress = db.execute("SELECT next_index,cardinality(recipients),sent,failed FROM broadcast_jobs WHERE id=?", (job_id,)).fetchone()
+            bot.send_message(chat_id, f"Mailing #{job_id} paused. Progress: {progress[0]}/{progress[1]} | sent {progress[2]} | failed {progress[3]}", reply_markup=kb)
+        else:
+            bot.send_message(chat_id, f"Mailing job #{job_id}: {new_status}.")
     elif data.startswith("wd:"):
         _, action, wid_text = data.split(":")
         wid = int(wid_text)
         with connect() as db:
             row = db.execute("SELECT user_id,points,status FROM withdrawals WHERE id=?", (wid,)).fetchone()
-            if not row or row[2] != "Pending":
-
+            if not row:
                 return
-            target, points, _ = row
-            if action == "approve":
-                db.execute("UPDATE withdrawals SET status='Approved', processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'", (wid,))
+            target, points, current_status = row
+            if action == "paid":
+                if current_status != "Approved":
+                    bot.send_message(chat_id, "Only approved withdrawals can be marked paid.")
+                    return
+                cur = db.execute(
+                    "UPDATE withdrawals SET status='Paid',paid_at=CURRENT_TIMESTAMP "
+                    "WHERE id=? AND status='Approved'",
+                    (wid,)
+                )
+                if cur.rowcount != 1:
+                    return
+            elif current_status != "Pending":
+                return
+            elif action == "approve":
+                cur = db.execute(
+                    "UPDATE withdrawals SET status='Approved',processed_at=CURRENT_TIMESTAMP "
+                    "WHERE id=? AND status='Pending'",
+                    (wid,)
+                )
+                if cur.rowcount != 1:
+                    return
             elif action == "reject":
-                db.execute("UPDATE withdrawals SET status='Rejected', processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'", (wid,))
+                cur = db.execute(
+                    "UPDATE withdrawals SET status='Rejected',processed_at=CURRENT_TIMESTAMP "
+                    "WHERE id=? AND status='Pending'",
+                    (wid,)
+                )
+                if cur.rowcount != 1:
+                    return
+                # Refund only if this request was successfully transitioned once.
                 db.execute("UPDATE users SET points=points+? WHERE user_id=?", (points, target))
             else:
-
                 return
 
         try:
@@ -1119,7 +1454,9 @@ def callbacks(call):
         except Exception:
             pass
         try:
-            if action == "approve":
+            if action == "paid":
+                bot.send_message(target, f"💸 Withdrawal #{wid} has been marked as PAID by the administrator. Please check your GCash account.")
+            elif action == "approve":
                 bot.send_message(
                     target,
                     "✅ <b>WITHDRAWAL REQUEST APPROVED</b>\n"
@@ -1149,19 +1486,44 @@ def callbacks(call):
 
 # ---------------- TEXT CONVERSATION STEPS ----------------
 
-@bot.message_handler(func=lambda m: bool(m.from_user and m.from_user.id in pending_actions), content_types=["text"])
+@bot.message_handler(func=lambda m: bool(m.from_user and m.from_user.id in pending_actions), content_types=["text", "photo"])
 def handle_pending_action(message):
     uid = message.from_user.id
     state = pending_actions.get(uid)
     if not state:
         return
-    if message.text.strip().lower() == "/cancel":
+    incoming_text = (message.text or message.caption or "").strip()
+    if incoming_text.lower() == "/cancel":
         pending_actions.pop(uid, None)
-        bot.reply_to(message, "Withdrawal request cancelled.")
+        bot.reply_to(message, "Cancelled.")
         return
     if is_banned(uid):
         pending_actions.pop(uid, None)
         bot.reply_to(message, "Your account is restricted.")
+        return
+
+    if state["step"] != "broadcast_message" and message.content_type != "text":
+        bot.reply_to(message, "Please send text for this step, or use /cancel.")
+        return
+
+    if state["step"] in ("set_challenge_referrals", "set_daily_bonus", "set_game_reward", "set_referral_reward"):
+        if not is_admin(uid):
+            pending_actions.pop(uid, None)
+            return
+        raw = message.text.strip().replace(",", "")
+        if not raw.isdigit() or int(raw) > 100000000:
+            bot.reply_to(message, "Enter a whole number from 0 to 100,000,000, or /cancel.")
+            return
+        setting_map = {
+            "set_challenge_referrals": ("challenge_referrals", "Mystery Challenge unlock requirement", " valid referrals"),
+            "set_daily_bonus": ("daily_bonus", "Daily Bonus", " MP"),
+            "set_game_reward": ("game_reward", "Correct-answer game reward", " MP"),
+            "set_referral_reward": ("referral_reward", "Valid-referral reward", " MP"),
+        }
+        setting_key, label, suffix = setting_map[state["step"]]
+        set_setting(setting_key, int(raw))
+        pending_actions.pop(uid, None)
+        bot.reply_to(message, f"✅ {label} updated to {int(raw):,}{suffix}.")
         return
 
     if state["step"] == "set_withdrawal_limit":
@@ -1183,25 +1545,31 @@ def handle_pending_action(message):
         if not is_admin(uid):
             pending_actions.pop(uid, None)
             return
-        announcement = message.text.strip()
-        if not announcement or len(announcement) > 3500:
-            bot.reply_to(message, "Announcement must be between 1 and 3,500 characters. Try again or /cancel.")
+        if message.content_type == "photo":
+            caption = (message.caption or "").strip()
+            if len(caption) > 900:
+                bot.reply_to(message, "Caption is too long. Keep it within 900 characters, or send /cancel.")
+                return
+            draft = {"type": "photo", "file_id": message.photo[-1].file_id, "caption": caption}
+        elif message.content_type == "text":
+            announcement = (message.text or "").strip()
+            if not announcement or len(announcement) > 3500:
+                bot.reply_to(message, "Announcement must be between 1 and 3,500 characters. Try again or /cancel.")
+                return
+            draft = {"type": "text", "text": announcement}
+        else:
+            bot.reply_to(message, "Send text or a photo with an optional caption.")
             return
         pending_actions.pop(uid, None)
-        broadcast_drafts[uid] = announcement
+        broadcast_drafts[uid] = draft
         with connect() as db:
-            recipient_count = db.execute("SELECT COUNT(*) FROM users WHERE user_id != ?", (ADMIN_ID,)).fetchone()[0]
-        bot.send_message(
-            message.chat.id,
-            "📣 <b>ANNOUNCEMENT PREVIEW</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"{html.escape(announcement)}\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"👥 Recipients: <b>{recipient_count}</b> registered users\n\n"
-            "Send this announcement to everyone?",
-            parse_mode="HTML",
-            reply_markup=broadcast_confirm_buttons()
-        )
+            recipient_count = db.execute("SELECT COUNT(*) FROM users u WHERE u.user_id != ? AND NOT EXISTS (SELECT 1 FROM banned_users b WHERE b.user_id=u.user_id)", (ADMIN_ID,)).fetchone()[0]
+        prompt = f"📣 <b>ANNOUNCEMENT PREVIEW</b>\n━━━━━━━━━━━━━━━━━━\n👥 Recipients: <b>{recipient_count}</b> registered users\n\nSend this announcement?"
+        if draft["type"] == "photo":
+            bot.send_photo(message.chat.id, draft["file_id"], caption=(draft["caption"] or None))
+        else:
+            bot.send_message(message.chat.id, html.escape(draft["text"]))
+        bot.send_message(message.chat.id, prompt, parse_mode="HTML", reply_markup=broadcast_confirm_buttons())
         return
 
     if state["step"] == "amount":
@@ -1325,19 +1693,34 @@ def test_referral(message):
             cur = conn.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ADMIN_ID, test_user_id))
             first = cur.rowcount
             if first == 1:
-                conn.execute("UPDATE users SET points=points+? WHERE user_id=?", (REFERRAL_REWARD, ADMIN_ID))
+                conn.execute("UPDATE users SET points=points+? WHERE user_id=?", (get_referral_reward(), ADMIN_ID))
             cur = conn.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ADMIN_ID, test_user_id))
             second = cur.rowcount
             after = conn.execute("SELECT points FROM users WHERE user_id=?", (ADMIN_ID,)).fetchone()[0]
             conn.rollback()
         finally:
             conn.close()
-        if first == 1 and second == 0 and after-before == REFERRAL_REWARD:
+        if first == 1 and second == 0 and after-before == get_referral_reward():
             bot.reply_to(message, "✅ REFERRAL TEST PASSED!\nFirst reward works; duplicate blocked; real wallet unchanged.")
         else:
             bot.reply_to(message, "❌ REFERRAL TEST FAILED.")
     except Exception as exc:
         bot.reply_to(message, f"❌ TEST ERROR: {exc}")
 
+def resume_interrupted_broadcasts():
+    """Resume persisted mailing jobs left Running after a Railway restart."""
+    with connect() as db:
+        jobs = db.execute(
+            "SELECT id,created_by FROM broadcast_jobs WHERE status='Running' ORDER BY id"
+        ).fetchall()
+    for job_id, created_by in jobs:
+        threading.Thread(
+            target=run_broadcast_job,
+            args=(job_id, created_by),
+            daemon=True
+        ).start()
+
+
+resume_interrupted_broadcasts()
 print("MysteryBox 188 bot is running...")
 bot.infinity_polling()
