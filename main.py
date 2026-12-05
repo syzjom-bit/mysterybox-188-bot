@@ -1358,7 +1358,21 @@ def callbacks(call):
             bot.send_message(chat_id, f"🏦 WITHDRAWAL\n\nMinimum: {get_min_withdrawal():,} points (₱{cash_value(get_min_withdrawal()):,.2f})\nYour balance: {points:,} points\n\nYou need more points.")
         else:
             pending_actions[uid] = {"step": "amount"}
-            bot.send_message(chat_id, f"🏦 WITHDRAWAL REQUEST\n\nAvailable balance: {points:,} points\nMinimum request: {get_min_withdrawal():,} points\n\nSend the amount of points you want to withdraw.\nSend /cancel to stop.")
+            bot.send_message(
+                chat_id,
+                "🏦 <b>WITHDRAWAL REQUEST</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"⭐ Available balance: <b>{points:,} MP</b>\n"
+                f"💵 Cash value: <b>₱{cash_value(points):,.2f}</b>\n\n"
+                "📌 <b>WITHDRAWAL INFORMATION</b>\n"
+                f"Minimum withdrawal: <b>{get_min_withdrawal():,} MP</b> "
+                f"(₱{cash_value(get_min_withdrawal()):,.2f})\n"
+                f"Conversion: <b>{POINTS_PER_PESO} MP = ₱1.00</b>\n\n"
+                "Send the amount of Mystery Points you want to withdraw.\n"
+                "I will show the estimated cash value before asking for your GCash details.\n\n"
+                "Send /cancel to stop.",
+                parse_mode="HTML"
+            )
     elif data == "daily":
         daily_bonus = get_int_setting("daily_bonus", DAILY_BONUS, 0, 100000000)
         today = datetime.now(PH_TIMEZONE).date().isoformat()
@@ -1791,7 +1805,12 @@ def handle_pending_action(message):
         state["step"] = "gcash_name"
         bot.reply_to(
             message,
-            "🏦 <b>WITHDRAWAL DETAILS</b>\n\n"
+            "🧾 <b>WITHDRAWAL SUMMARY</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"⭐ Requested amount: <b>{amount:,} MP</b>\n"
+            f"💵 Estimated cash value: <b>₱{cash_value(amount):,.2f}</b>\n"
+            f"📌 Conversion: <b>{POINTS_PER_PESO} MP = ₱1.00</b>\n\n"
+            "📱 <b>GCASH DETAILS</b>\n"
             "Please enter the <b>GCash Account Name</b> exactly as registered.\n\n"
             "Send /cancel to stop.",
             parse_mode="HTML"
