@@ -668,11 +668,19 @@ def start_question(user_id, chat_id, game):
     q = random.choice(remaining)
     active_questions[user_id] = {"game": game, "question_id": q["id"], "correct": q["correct"]}
     progress = f"Question {len(done)+1}/{total}"
+    starter_done, starter_total = starter_progress(user_id)
+    starter_status = (
+        f"\n\n📊 <b>STARTER CHALLENGE</b>\n"
+        f"Questions completed: <b>{starter_done}/{starter_total}</b>\n"
+        f"{progress_bar(starter_done, starter_total)}\n"
+        f"{max(0, starter_total - starter_done)} more question(s) to finish."
+    )
     markup = answer_menu(q["options"], game, q["id"])
     if game == "picture":
-        bot.send_photo(chat_id, q["photo"], caption=f"🖼️ <b>MYSTERY PICTURE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn {get_game_reward()} Mystery Points.", parse_mode="HTML", reply_markup=markup)
+        bot.send_photo(chat_id, q["photo"], caption=f"🖼️ <b>MYSTERY PICTURE</b>\n{progress}{starter_status}\n\n{q['question']}\n\nChoose the correct answer below to earn {get_game_reward()} Mystery Points.", parse_mode="HTML", reply_markup=markup)
     else:
-        bot.send_message(chat_id, f"😀 <b>EMOJI DECODE</b>\n{progress}\n\n{q['question']}\n\nChoose the correct answer below to earn {get_game_reward()} Mystery Points.", parse_mode="HTML", reply_markup=markup)
+        bot.send_message(chat_id, f"😀 <b>EMOJI DECODE</b>\n{progress}{starter_status}\n\n{q['question']}\n\nChoose the correct answer below to earn {get_game_reward()} Mystery Points.", parse_mode="HTML", reply_markup=markup)
+
 
 def challenge_unlocked(user_id):
     if is_admin(user_id):
@@ -774,16 +782,53 @@ def submit_challenge_answer(user_id, chat_id, round_id, choice):
 def cash_value(points):
     return points / POINTS_PER_PESO
 
+def starter_progress(user_id):
+    """Return unique Starter Question progress across Picture + Emoji games."""
+    total = sum(len(items) for items in QUESTIONS.values())
+    with connect() as db:
+        completed = db.execute(
+            "SELECT COUNT(*) FROM completed_questions WHERE user_id=?",
+            (user_id,)
+        ).fetchone()[0]
+    return min(completed, total), total
+
+
+def progress_bar(done, total, width=10):
+    total = max(1, int(total))
+    filled = min(width, int((done / total) * width))
+    return "🟩" * filled + "⬜" * (width - filled)
+
+
+def referral_counts(user_id):
+    with connect() as db:
+        total = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (user_id,)).fetchone()[0]
+        valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (user_id,)).fetchone()[0]
+    pending = max(0, total - valid)
+    required = get_int_setting("challenge_referrals", 5, 0, 1000000)
+    remaining = max(0, required - valid)
+    return total, pending, valid, remaining, required
+
+
 def welcome_text(user_id):
     points = get_user(user_id)
+    _, _, valid, remaining, required = referral_counts(user_id)
+    referral_progress = (
+        f"👥 <b>YOUR REFERRAL PROGRESS</b>\n"
+        f"<b>{valid}/{required}</b> valid invites\n"
+        f"{progress_bar(valid, required)}\n"
+        + (f"Only <b>{remaining}</b> more valid invite(s) to unlock Mystery Challenge 188!\n\n"
+           if remaining else "🎉 <b>Mystery Challenge 188 is unlocked!</b>\n\n")
+    )
     return (
         "🎁 <b>WELCOME TO MYSTERYBOX 188!</b>\n"
         "Play games, earn Mystery Points, and enjoy rewards.\n\n"
         f"⭐ <b>YOUR BALANCE:</b> {points:,} MP\n"
         f"💵 <b>CASH VALUE:</b> ₱{cash_value(points):,.2f}\n\n"
+        + referral_progress +
         "🎯 <b>PLAY • EARN • REDEEM</b>\n"
         "Choose an option below to continue."
     )
+
 
 def wallet_text(user_id):
     points = get_user(user_id)
@@ -835,29 +880,49 @@ def profile_text(user_id, first_name="", username=""):
 def referral_text(user_id):
     username = bot.get_me().username
     link = f"https://t.me/{username}?start={user_id}"
+    total, pending, valid, remaining, required = referral_counts(user_id)
+    progress_message = (
+        f"🎯 <b>VALID INVITES: {valid}/{required}</b>\n"
+        f"{progress_bar(valid, required)}\n"
+        + (f"Only <b>{remaining}</b> more valid invite(s) to unlock Mystery Challenge 188.\n\n"
+           if remaining else "🎉 <b>Mystery Challenge 188 is unlocked!</b>\n\n")
+    )
     return (
         "👥 <b>REFER & EARN</b>\n"
         f"🎁 Earn <b>+{get_referral_reward()} MP</b> for every valid referral.\n\n"
+        + progress_message +
+        "📊 <b>REFERRAL COUNTER</b>\n"
+        f"👥 Total Invited: <b>{total}</b>\n"
+        f"⏳ Pending Referrals: <b>{pending}</b>\n"
+        f"✅ Valid Referrals: <b>{valid}</b>\n"
+        f"🎯 Remaining Invites: <b>{remaining}</b>\n\n"
         "<b>How it works</b>\n"
         "1. Invite a new friend using your link.\n"
-        "2. They must complete all 15 questions (10 Picture + 5 Emoji).\n"
+        "2. They must complete all 15 Starter Questions (10 Picture + 5 Emoji).\n"
         f"3. You receive {get_referral_reward()} MP automatically.\n\n"
         "✅ Wrong answers count.\n"
-        "⏳ Reward is pending until all 15 are completed.\n\n"
+        "⏳ Reward stays pending until all 15 are completed.\n\n"
         "🔗 <b>YOUR REFERRAL LINK</b>\n"
         f"<code>{html.escape(link)}</code>\n\n"
-        "Copy the link above or tap the button below to share it."
+        "Tap the button below to share your personal invitation."
     )
 
 
 def referral_share_keyboard(user_id):
     username = bot.get_me().username
     link = f"https://t.me/{username}?start={user_id}"
-    share_url = "https://t.me/share/url?url=" + quote(link, safe="") + "&text=" + quote("Join MysteryBox 188 and earn rewards!", safe="")
+    share_text = (
+        "🎁 Join me on MysteryBox 188!\n"
+        "Play Mystery Picture and Emoji Decode, complete the 15 Starter Questions, "
+        "and earn Mystery Points.\n\n"
+        "Start here: " + link
+    )
+    share_url = "https://t.me/share/url?url=" + quote(link, safe="") + "&text=" + quote(share_text, safe="")
     kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(InlineKeyboardButton("📤 SHARE REFERRAL LINK", url=share_url))
+    kb.add(InlineKeyboardButton("📤 INVITE FRIENDS", url=share_url))
     kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
     return kb
+
 
 
 def award_referral_if_qualified(invited_user_id):
@@ -898,8 +963,8 @@ def award_referral_if_qualified(invited_user_id):
         bot.send_message(
             inviter_id,
             "🎉 <b>REFERRAL REWARD RECEIVED!</b>\n━━━━━━━━━━━━━━━━━━\n"
-            "Your invited friend has successfully completed all 15 game questions.\n\n"
-            f"⭐ You received <b>+{reward_amount} Mystery Points</b>!\n"
+            "Your invited friend has completed all 15 Starter Questions.\n\n"
+            f"⭐ Your <b>+{reward_amount} MP</b> referral reward has been credited!\n"
             f"💰 New wallet balance: <b>{balance:,} MP</b>\n\n"
             "Thank you for inviting friends to MysteryBox 188!",
             parse_mode="HTML"
@@ -1217,7 +1282,13 @@ def callbacks(call):
         result = (f"🎉 <b>WELL DONE! CORRECT ANSWER</b>\n\n⭐ <b>+{get_game_reward()} Mystery Points</b> added to your wallet!" if correct
                   else f"❌ <b>NOT QUITE!</b>\n\nCorrect answer: <b>{q['options'][q['correct']]}</b>\nNo points were awarded this time.")
         balance = get_user(uid)
-        result += f"\n\n📊 <b>GAME PROGRESS</b>\n{done}/{total} questions completed\n⭐ Wallet balance: {balance:,} MP"
+        starter_done, starter_total = starter_progress(uid)
+        result += (
+            f"\n\n📊 <b>STARTER CHALLENGE PROGRESS</b>\n"
+            f"{starter_done}/{starter_total} questions completed\n"
+            f"{progress_bar(starter_done, starter_total)}\n"
+            f"⭐ Wallet balance: {balance:,} MP"
+        )
         if done == total:
             result += "\n\n🏆 <b>GAME COMPLETED!</b>\nYou have answered all available questions in this game."
         if referral_rewarded:
