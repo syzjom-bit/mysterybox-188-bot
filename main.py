@@ -1355,7 +1355,24 @@ def callbacks(call):
         if pending:
             bot.send_message(chat_id, "⏳ You already have a pending withdrawal.")
         elif points < get_min_withdrawal():
-            bot.send_message(chat_id, f"🏦 WITHDRAWAL\n\nMinimum: {get_min_withdrawal():,} points (₱{cash_value(get_min_withdrawal()):,.2f})\nYour balance: {points:,} points\n\nYou need more points.")
+            minimum = get_min_withdrawal()
+            shortfall = minimum - points
+            bot.send_message(
+                chat_id,
+                "🏦 <b>WITHDRAWAL</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "⭐ <b>YOUR CURRENT BALANCE</b>\n"
+                f"{points:,} MP\n"
+                f"💵 Cash value: ₱{cash_value(points):,.2f}\n\n"
+                "📌 <b>WITHDRAWAL REQUIREMENT</b>\n"
+                f"Minimum withdrawal: <b>{minimum:,} MP</b> "
+                f"(₱{cash_value(minimum):,.2f})\n\n"
+                "⚠️ <b>INSUFFICIENT BALANCE</b>\n"
+                f"You need <b>{shortfall:,} more MP</b> to unlock withdrawals.\n\n"
+                "🎮 Keep playing and earning Mystery Points!\n"
+                "Complete games and claim your Daily Bonus.",
+                parse_mode="HTML"
+            )
         else:
             pending_actions[uid] = {"step": "amount"}
             bot.send_message(
