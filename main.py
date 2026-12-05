@@ -12,7 +12,7 @@ import threading
 from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
 
 # MysteryBox 188
 TOKEN = os.getenv("BOT_TOKEN")
@@ -174,9 +174,11 @@ with connect() as db:
         id BIGSERIAL PRIMARY KEY, created_by BIGINT NOT NULL, payload JSONB NOT NULL,
         recipients BIGINT[] NOT NULL, next_index INTEGER NOT NULL DEFAULT 0,
         sent INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+        failed_recipients BIGINT[] NOT NULL DEFAULT ARRAY[]::BIGINT[],
         status TEXT NOT NULL DEFAULT 'Queued', created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
     )""")
+    db.execute("ALTER TABLE broadcast_jobs ADD COLUMN IF NOT EXISTS failed_recipients BIGINT[] NOT NULL DEFAULT ARRAY[]::BIGINT[]")
     db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ")
     db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS admin_note TEXT")
     db.execute("""CREATE TABLE IF NOT EXISTS referral_rewards (
@@ -419,6 +421,17 @@ _broadcast_worker_locks_guard = threading.Lock()
 
 # ---------------- MENUS ----------------
 
+def side_menu(user_id):
+    """Persistent Telegram menu shown beside the message input."""
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2, is_persistent=True)
+    kb.add(KeyboardButton("🏠 Main Menu"), KeyboardButton("🎮 Play Games"))
+    kb.add(KeyboardButton("🎁 Daily Bonus"), KeyboardButton("👤 My Profile"))
+    kb.add(KeyboardButton("👥 Refer & Earn"), KeyboardButton("🏦 Withdraw"))
+    if is_admin(user_id):
+        kb.add(KeyboardButton("🛡 Admin Panel"))
+    return kb
+
+
 def main_menu():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -514,33 +527,56 @@ def approved_withdrawal_buttons(wid):
     return kb
 
 
+def _broadcast_status_keyboard(job_id, status, has_failed=False):
+    kb = InlineKeyboardMarkup(row_width=2)
+    if status == "Running":
+        kb.add(InlineKeyboardButton("⏸ Pause", callback_data=f"mail:pause:{job_id}"), InlineKeyboardButton("⏹ Stop", callback_data=f"mail:stop:{job_id}"))
+    elif status == "Paused":
+        kb.add(InlineKeyboardButton("▶️ Resume", callback_data=f"mail:resume:{job_id}"), InlineKeyboardButton("⏹ Stop", callback_data=f"mail:stop:{job_id}"))
+    elif has_failed:
+        kb.add(InlineKeyboardButton("🔁 Retry Failed", callback_data=f"mail:retry:{job_id}"))
+    return kb
+
+
+def _broadcast_status_text(job_id, status, processed, total, sent, failed):
+    pct = (processed / total * 100) if total else 100
+    return (f"📣 <b>MAILING #{job_id}</b> — {status.upper()}\n"
+            f"Progress: <b>{processed:,}/{total:,}</b> ({pct:.1f}%)\n"
+            f"✅ Sent: <b>{sent:,}</b>\n❌ Failed: <b>{failed:,}</b>\n"
+            f"👥 Remaining: <b>{max(total-processed, 0):,}</b>")
+
+
 def _run_broadcast_job_locked(job_id, admin_chat_id):
-    """Run one persisted mailing job. Cursor advances even if pause is clicked mid-send."""
+    """Run one persisted mailing job and report progress every 1,000 recipients."""
     while True:
         with connect() as db:
             row = db.execute(
-                "SELECT payload,recipients,next_index,sent,failed,status FROM broadcast_jobs WHERE id=?",
+                "SELECT payload,recipients,next_index,sent,failed,status,failed_recipients FROM broadcast_jobs WHERE id=?",
                 (job_id,)
             ).fetchone()
         if not row:
             return
-        payload, recipients, index, sent, failed, status = row
+        payload, recipients, index, sent, failed, status, failed_recipients = row
         if status in ("Paused", "Stopped", "Completed", "Failed"):
+            if status in ("Stopped", "Paused"):
+                try:
+                    bot.send_message(admin_chat_id, _broadcast_status_text(job_id, status, index, len(recipients), sent, failed), parse_mode="HTML", reply_markup=_broadcast_status_keyboard(job_id, status, bool(failed_recipients)))
+                except Exception:
+                    pass
             return
         if index >= len(recipients):
             with connect() as db:
-                db.execute(
-                    "UPDATE broadcast_jobs SET status='Completed',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='Running'",
-                    (job_id,)
-                )
-            try:
-                bot.send_message(admin_chat_id, f"✅ Mailing #{job_id} completed. Sent: {sent}; failed: {failed}; total: {len(recipients)}")
-            except Exception:
-                pass
+                db.execute("UPDATE broadcast_jobs SET status='Completed',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='Running'", (job_id,))
+                final = db.execute("SELECT next_index,cardinality(recipients),sent,failed,failed_recipients FROM broadcast_jobs WHERE id=?", (job_id,)).fetchone()
+            if final:
+                processed, total, sent, failed, failed_recipients = final
+                try:
+                    bot.send_message(admin_chat_id, _broadcast_status_text(job_id, "Completed", processed, total, sent, failed), parse_mode="HTML", reply_markup=_broadcast_status_keyboard(job_id, "Completed", bool(failed_recipients)))
+                except Exception:
+                    pass
             return
 
         recipient = recipients[index]
-        succeeded = False
         try:
             draft = payload if isinstance(payload, dict) else json.loads(payload)
             if not isinstance(draft, dict) or draft.get("type") not in ("photo", "text"):
@@ -551,19 +587,14 @@ def _run_broadcast_job_locked(job_id, admin_chat_id):
                 raise ValueError("Text broadcast is empty")
         except Exception:
             with connect() as db:
-                db.execute(
-                    "UPDATE broadcast_jobs SET status='Failed',updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (job_id,)
-                )
-            try:
-                bot.send_message(admin_chat_id, f"❌ Mailing #{job_id} stopped: saved announcement data is invalid.")
-            except Exception:
-                pass
+                db.execute("UPDATE broadcast_jobs SET status='Failed',updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
+            bot.send_message(admin_chat_id, f"❌ Mailing #{job_id} stopped: saved announcement data is invalid.")
             return
-        # Retry Telegram flood-control responses instead of counting them as failed.
+
+        succeeded = False
         for attempt in range(4):
             try:
-                if draft.get("type") == "photo":
+                if draft["type"] == "photo":
                     bot.send_photo(recipient, draft["file_id"], caption=draft.get("caption") or None)
                 else:
                     bot.send_message(recipient, draft["text"])
@@ -573,33 +604,32 @@ def _run_broadcast_job_locked(job_id, admin_chat_id):
                 retry_after = getattr(exc, "retry_after", None)
                 if retry_after is None:
                     retry_after = getattr(getattr(exc, "result", None), "retry_after", None)
-                if retry_after is None:
-                    result_json = getattr(exc, "result_json", None)
-                    if isinstance(result_json, dict):
-                        retry_after = (result_json.get("parameters") or {}).get("retry_after")
+                if retry_after is None and isinstance(getattr(exc, "result_json", None), dict):
+                    retry_after = (exc.result_json.get("parameters") or {}).get("retry_after")
                 if retry_after and attempt < 3:
-                    time.sleep(min(max(float(retry_after), 1), 60))
+                    time.sleep(max(float(retry_after), 1))
                     continue
-                # Permanent errors (blocked/deactivated user, invalid media, etc.)
-                # are counted as failed and the job continues.
-                succeeded = False
                 break
 
-        # Persist the attempted recipient after the Telegram API result. If a process
-        # crashes after Telegram accepts a message but before this write commits, the
-        # outcome is inherently ambiguous and that one recipient may be retried.
+        # Store failed user IDs so Retry Failed never re-sends to successful recipients.
         with connect() as db:
-            db.execute(
-                "UPDATE broadcast_jobs SET next_index=?,sent=sent+?,failed=failed+?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND next_index=?",
-                (index + 1, 1 if succeeded else 0, 0 if succeeded else 1, job_id, index)
-            )
-        if (index + 1) % 100 == 0:
-            try:
-                bot.send_message(admin_chat_id, f"📣 Mailing #{job_id}: {index + 1}/{len(recipients)} processed")
-            except Exception:
-                pass
-        time.sleep(0.05)
+            if succeeded:
+                db.execute("UPDATE broadcast_jobs SET next_index=?,sent=sent+1,failed_recipients=array_remove(failed_recipients,?),updated_at=CURRENT_TIMESTAMP WHERE id=? AND next_index=?", (index + 1, recipient, job_id, index))
+            else:
+                db.execute("UPDATE broadcast_jobs SET next_index=?,failed=failed+1,failed_recipients=array_append(failed_recipients,?),updated_at=CURRENT_TIMESTAMP WHERE id=? AND next_index=?", (index + 1, recipient, job_id, index))
 
+        processed = index + 1
+        if processed % 1000 == 0 or processed == len(recipients):
+            with connect() as db:
+                stats = db.execute("SELECT sent,failed,failed_recipients FROM broadcast_jobs WHERE id=?", (job_id,)).fetchone()
+            if stats:
+                sent_now, failed_now, failed_ids = stats
+                label = "Running"
+                try:
+                    bot.send_message(admin_chat_id, _broadcast_status_text(job_id, label, processed, len(recipients), sent_now, failed_now), parse_mode="HTML", reply_markup=_broadcast_status_keyboard(job_id, label, bool(failed_ids)))
+                except Exception:
+                    pass
+        time.sleep(0.05)
 
 def run_broadcast_job(job_id, admin_chat_id):
     """Serialize workers for this job; a resume worker waits for any exiting worker."""
@@ -929,16 +959,17 @@ def start(message):
     if is_banned(uid):
         bot.send_message(message.chat.id, "⛔ Your account is restricted. Please contact support.")
         return
+    # Persistent side menu + inline menu. Telegram supports only one reply_markup
+    # per message, so send the welcome with the side keyboard and the actions below.
     if WELCOME_GIF_FILE_ID:
         bot.send_animation(
-            message.chat.id,
-            WELCOME_GIF_FILE_ID,
-            caption=welcome_text(uid),
-            parse_mode="HTML",
-            reply_markup=main_menu()
+            message.chat.id, WELCOME_GIF_FILE_ID,
+            caption=welcome_text(uid), parse_mode="HTML",
+            reply_markup=side_menu(uid)
         )
     else:
-        bot.send_message(message.chat.id, welcome_text(uid), parse_mode="HTML", reply_markup=main_menu())
+        bot.send_message(message.chat.id, welcome_text(uid), parse_mode="HTML", reply_markup=side_menu(uid))
+    bot.send_message(message.chat.id, "👇 Choose an option:", reply_markup=main_menu())
 
 @bot.message_handler(commands=["admin"])
 def admin_command(message):
@@ -1380,15 +1411,36 @@ def callbacks(call):
             return
         with connect() as db:
             recipients = [row[0] for row in db.execute("SELECT u.user_id FROM users u WHERE u.user_id != ? AND NOT EXISTS (SELECT 1 FROM banned_users b WHERE b.user_id=u.user_id) ORDER BY u.user_id", (ADMIN_ID,)).fetchall()]
-            cur = db.execute("INSERT INTO broadcast_jobs(created_by,payload,recipients,status) VALUES(?,?,?::jsonb,'Running') RETURNING id", (ADMIN_ID, json.dumps(draft), recipients))
+            if not recipients:
+                bot.send_message(chat_id, "No eligible registered users were found. Mailing was not started.")
+                return
+            # payload is JSONB; cast the second parameter, not the recipients array.
+            cur = db.execute(
+                "INSERT INTO broadcast_jobs(created_by,payload,recipients,status) VALUES(?,?::jsonb,?,'Running') RETURNING id",
+                (ADMIN_ID, json.dumps(draft), recipients)
+            )
             job_id = cur.fetchone()[0]
         try:
             bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
         except Exception:
             pass
-        kb = InlineKeyboardMarkup(row_width=2)
-        kb.add(InlineKeyboardButton("⏸ Pause", callback_data=f"mail:pause:{job_id}"), InlineKeyboardButton("⏹ Stop", callback_data=f"mail:stop:{job_id}"))
-        bot.send_message(chat_id, f"📣 Mailing job #{job_id} started. Recipients: {len(recipients)}\nProgress will be reported here.", reply_markup=kb)
+        kb = _broadcast_status_keyboard(job_id, "Running")
+        bot.send_message(chat_id, _broadcast_status_text(job_id, "Running", 0, len(recipients), 0, 0), parse_mode="HTML", reply_markup=kb)
+        threading.Thread(target=run_broadcast_job, args=(job_id, chat_id), daemon=True).start()
+    elif data.startswith("mail:retry:"):
+        job_id = int(data.split(":")[2])
+        with connect() as db:
+            row = db.execute("SELECT payload,failed_recipients,status FROM broadcast_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row[2] != "Completed":
+                bot.send_message(chat_id, "Retry is available only after the mailing is completed.")
+                return
+            payload, failed_ids, status = row
+            if not failed_ids:
+                bot.send_message(chat_id, "There are no failed recipients to retry.")
+                return
+            db.execute("UPDATE broadcast_jobs SET recipients=failed_recipients,next_index=0,sent=0,failed=0,failed_recipients=ARRAY[]::BIGINT[],status='Running',updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
+            total_retry = len(failed_ids)
+        bot.send_message(chat_id, f"🔁 Retrying only {total_retry:,} failed recipients from mailing #{job_id}. Successful recipients will not receive this retry.")
         threading.Thread(target=run_broadcast_job, args=(job_id, chat_id), daemon=True).start()
     elif data.startswith("mail:pause:") or data.startswith("mail:resume:") or data.startswith("mail:stop:"):
         _, action, job_text = data.split(":")
@@ -1400,8 +1452,7 @@ def callbacks(call):
         if action == "resume":
             threading.Thread(target=run_broadcast_job, args=(job_id, chat_id), daemon=True).start()
         if action == "pause":
-            kb = InlineKeyboardMarkup(row_width=2)
-            kb.add(InlineKeyboardButton("▶️ Resume", callback_data=f"mail:resume:{job_id}"), InlineKeyboardButton("⏹ Stop", callback_data=f"mail:stop:{job_id}"))
+            kb = _broadcast_status_keyboard(job_id, "Paused")
             with connect() as db:
                 progress = db.execute("SELECT next_index,cardinality(recipients),sent,failed FROM broadcast_jobs WHERE id=?", (job_id,)).fetchone()
             bot.send_message(chat_id, f"Mailing #{job_id} paused. Progress: {progress[0]}/{progress[1]} | sent {progress[2]} | failed {progress[3]}", reply_markup=kb)
@@ -1484,6 +1535,58 @@ def callbacks(call):
         except Exception:
             pass
 
+# ---------------- PERSISTENT SIDE MENU ----------------
+
+@bot.message_handler(func=lambda m: bool(m.from_user and m.from_user.id not in pending_actions and (m.text or "").strip() in {
+    "🏠 Main Menu", "🎮 Play Games", "🎁 Daily Bonus", "👤 My Profile",
+    "👥 Refer & Earn", "🏦 Withdraw", "🛡 Admin Panel"
+}), content_types=["text"])
+def handle_side_menu(message):
+    uid = message.from_user.id
+    chat_id = message.chat.id
+    choice = (message.text or "").strip()
+    update_telegram_profile(message.from_user)
+    if is_banned(uid):
+        bot.send_message(chat_id, "⛔ Your account is restricted. Please contact support.")
+    elif choice == "🏠 Main Menu":
+        bot.send_message(chat_id, welcome_text(uid), parse_mode="HTML", reply_markup=side_menu(uid))
+        bot.send_message(chat_id, "👇 Choose an option:", reply_markup=main_menu())
+    elif choice == "🎮 Play Games":
+        bot.send_message(chat_id, "🎮 <b>MYSTERY GAMES</b>\nChoose a game to begin.", parse_mode="HTML", reply_markup=game_menu())
+    elif choice == "🎁 Daily Bonus":
+        daily_bonus = get_int_setting("daily_bonus", DAILY_BONUS, 0, 100000000)
+        today = datetime.now(PH_TIMEZONE).date().isoformat()
+        with connect() as db:
+            cur = db.execute("UPDATE users SET points=points+?, daily_claim_date=? WHERE user_id=? AND daily_claim_date IS DISTINCT FROM ?", (daily_bonus, today, uid, today))
+            already_claimed = cur.rowcount != 1
+            row = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()
+            balance = row[0] if row else 0
+        if already_claimed:
+            bot.send_message(chat_id, f"🎁 You already claimed today's bonus.\nBalance: {balance:,} MP", reply_markup=back_to_home_menu())
+        else:
+            bot.send_message(chat_id, f"🎉 Daily bonus claimed: +{daily_bonus} MP\nBalance: {balance:,} MP", reply_markup=back_to_home_menu())
+    elif choice == "👤 My Profile":
+        bot.send_message(chat_id, profile_text(uid, message.from_user.first_name, message.from_user.username), parse_mode="HTML", reply_markup=back_to_home_menu())
+    elif choice == "👥 Refer & Earn":
+        bot.send_message(chat_id, referral_text(uid), parse_mode="HTML", reply_markup=referral_share_keyboard(uid))
+    elif choice == "🏦 Withdraw":
+        points = get_user(uid)
+        with connect() as db:
+            pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (uid,)).fetchone()
+        if pending:
+            bot.send_message(chat_id, "⏳ You already have a pending withdrawal.")
+        elif points < get_min_withdrawal():
+            bot.send_message(chat_id, f"🏦 Minimum: {get_min_withdrawal():,} MP (₱{cash_value(get_min_withdrawal()):,.2f})\nYour balance: {points:,} MP")
+        else:
+            pending_actions[uid] = {"step": "amount"}
+            bot.send_message(chat_id, f"🏦 Send the amount of points you want to withdraw.\nMinimum: {get_min_withdrawal():,} MP\nSend /cancel to stop.")
+    elif choice == "🛡 Admin Panel":
+        if is_admin(uid):
+            bot.send_message(chat_id, "🛡️ MYSTERYBOX 188 ADMIN PANEL", reply_markup=admin_menu())
+        else:
+            bot.send_message(chat_id, "⛔ Admin access only.")
+
+
 # ---------------- TEXT CONVERSATION STEPS ----------------
 
 @bot.message_handler(func=lambda m: bool(m.from_user and m.from_user.id in pending_actions), content_types=["text", "photo"])
@@ -1493,6 +1596,12 @@ def handle_pending_action(message):
     if not state:
         return
     incoming_text = (message.text or message.caption or "").strip()
+    side_menu_choices = {"🏠 Main Menu", "🎮 Play Games", "🎁 Daily Bonus", "👤 My Profile", "👥 Refer & Earn", "🏦 Withdraw", "🛡 Admin Panel"}
+    if incoming_text in side_menu_choices:
+        pending_actions.pop(uid, None)
+        bot.reply_to(message, "Previous action cancelled. Opening the menu…")
+        handle_side_menu(message)
+        return
     if incoming_text.lower() == "/cancel":
         pending_actions.pop(uid, None)
         bot.reply_to(message, "Cancelled.")
