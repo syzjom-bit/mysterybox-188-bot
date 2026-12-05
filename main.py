@@ -12,7 +12,7 @@ import threading
 from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, MenuButtonCommands
 
 # MysteryBox 188
 TOKEN = os.getenv("BOT_TOKEN")
@@ -421,17 +421,6 @@ _broadcast_worker_locks_guard = threading.Lock()
 
 # ---------------- MENUS ----------------
 
-def side_menu(user_id):
-    """Persistent Telegram menu shown beside the message input."""
-    kb = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2, is_persistent=True)
-    kb.add(KeyboardButton("🏠 Main Menu"), KeyboardButton("🎮 Play Games"))
-    kb.add(KeyboardButton("🎁 Daily Bonus"), KeyboardButton("👤 My Profile"))
-    kb.add(KeyboardButton("👥 Refer & Earn"), KeyboardButton("🏦 Withdraw"))
-    if is_admin(user_id):
-        kb.add(KeyboardButton("🛡 Admin Panel"))
-    return kb
-
-
 def main_menu():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -439,7 +428,8 @@ def main_menu():
         InlineKeyboardButton("🎁 DAILY BONUS", callback_data="daily"),
         InlineKeyboardButton("👤 MY PROFILE", callback_data="profile"),
         InlineKeyboardButton("👥 REFER & EARN", callback_data="refer"),
-        InlineKeyboardButton("🏦 WITHDRAW", callback_data="withdraw")
+        InlineKeyboardButton("🏦 WITHDRAW", callback_data="withdraw"),
+        InlineKeyboardButton("🎧 SUPPORT", callback_data="support")
     )
     return kb
 
@@ -506,6 +496,7 @@ def admin_menu():
         InlineKeyboardButton("👥 Referral Reward", callback_data="admin:set_referral_reward"),
         InlineKeyboardButton("🎮 Challenge Stats", callback_data="admin:challenge_stats"),
         InlineKeyboardButton("📣 Broadcast", callback_data="admin:broadcast"),
+        InlineKeyboardButton("📜 Mailing History", callback_data="admin:mail_history"),
         InlineKeyboardButton("👥 Referral Report", callback_data="admin:referrals"),
         InlineKeyboardButton("📤 Export Users CSV", callback_data="admin:export_users"),
         InlineKeyboardButton("🔛 Challenge On/Off", callback_data="admin:toggle_challenge"),
@@ -533,8 +524,9 @@ def _broadcast_status_keyboard(job_id, status, has_failed=False):
         kb.add(InlineKeyboardButton("⏸ Pause", callback_data=f"mail:pause:{job_id}"), InlineKeyboardButton("⏹ Stop", callback_data=f"mail:stop:{job_id}"))
     elif status == "Paused":
         kb.add(InlineKeyboardButton("▶️ Resume", callback_data=f"mail:resume:{job_id}"), InlineKeyboardButton("⏹ Stop", callback_data=f"mail:stop:{job_id}"))
-    elif has_failed:
+    if has_failed and status in ("Completed", "Stopped", "Failed"):
         kb.add(InlineKeyboardButton("🔁 Retry Failed", callback_data=f"mail:retry:{job_id}"))
+    kb.add(InlineKeyboardButton("📊 Check Progress", callback_data=f"mail:progress:{job_id}"))
     return kb
 
 
@@ -959,17 +951,31 @@ def start(message):
     if is_banned(uid):
         bot.send_message(message.chat.id, "⛔ Your account is restricted. Please contact support.")
         return
-    # Persistent side menu + inline menu. Telegram supports only one reply_markup
-    # per message, so send the welcome with the side keyboard and the actions below.
+    # One clean welcome message with inline navigation; no persistent reply keyboard.
     if WELCOME_GIF_FILE_ID:
         bot.send_animation(
             message.chat.id, WELCOME_GIF_FILE_ID,
             caption=welcome_text(uid), parse_mode="HTML",
-            reply_markup=side_menu(uid)
+            reply_markup=main_menu()
         )
     else:
-        bot.send_message(message.chat.id, welcome_text(uid), parse_mode="HTML", reply_markup=side_menu(uid))
-    bot.send_message(message.chat.id, "👇 Choose an option:", reply_markup=main_menu())
+        bot.send_message(
+            message.chat.id, welcome_text(uid), parse_mode="HTML",
+            reply_markup=main_menu()
+        )
+
+
+@bot.message_handler(commands=["menu"])
+def menu_command(message):
+    uid = message.from_user.id
+    update_telegram_profile(message.from_user)
+    if is_banned(uid):
+        bot.send_message(message.chat.id, "⛔ Your account is restricted. Please contact support.")
+        return
+    bot.send_message(
+        message.chat.id, welcome_text(uid), parse_mode="HTML",
+        reply_markup=main_menu()
+    )
 
 @bot.message_handler(commands=["admin"])
 def admin_command(message):
@@ -1400,6 +1406,24 @@ def callbacks(call):
         enabled = get_setting("challenge_enabled", "1") == "1"
         set_setting("challenge_enabled", "0" if enabled else "1")
         bot.send_message(chat_id, "Mystery Challenge is now " + ("DISABLED" if enabled else "ENABLED"))
+    elif data == "admin:mail_history":
+        with connect() as db:
+            rows = db.execute(
+                "SELECT id,status,next_index,cardinality(recipients),sent,failed,created_at,updated_at "
+                "FROM broadcast_jobs ORDER BY id DESC LIMIT 10"
+            ).fetchall()
+        if not rows:
+            bot.send_message(chat_id, "📜 No mailing history yet.", reply_markup=admin_menu())
+        else:
+            lines = ["📜 <b>MAILING HISTORY — LATEST 10</b>"]
+            for jid, status, processed, total, sent, failed, created, updated in rows:
+                pct = (processed / total * 100) if total else 100
+                lines.append(
+                    f"\n<b>#{jid} — {html.escape(str(status))}</b>\n"
+                    f"Progress: {processed:,}/{total:,} ({pct:.1f}%) | Sent: {sent:,} | Failed: {failed:,}\n"
+                    f"Updated: {html.escape(str(updated or created))}"
+                )
+            bot.send_message(chat_id, "\n".join(lines), parse_mode="HTML", reply_markup=admin_menu())
     elif data == "broadcast:cancel":
         broadcast_drafts.pop(uid, None)
 
@@ -1427,6 +1451,23 @@ def callbacks(call):
         kb = _broadcast_status_keyboard(job_id, "Running")
         bot.send_message(chat_id, _broadcast_status_text(job_id, "Running", 0, len(recipients), 0, 0), parse_mode="HTML", reply_markup=kb)
         threading.Thread(target=run_broadcast_job, args=(job_id, chat_id), daemon=True).start()
+    elif data.startswith("mail:progress:"):
+        job_id = int(data.split(":")[2])
+        with connect() as db:
+            row = db.execute(
+                "SELECT next_index,cardinality(recipients),sent,failed,status,failed_recipients "
+                "FROM broadcast_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+        if not row:
+            bot.send_message(chat_id, f"Mailing #{job_id} was not found.")
+            return
+        processed, total, sent, failed, status, failed_ids = row
+        bot.send_message(
+            chat_id,
+            _broadcast_status_text(job_id, status, processed, total, sent, failed),
+            parse_mode="HTML",
+            reply_markup=_broadcast_status_keyboard(job_id, status, bool(failed_ids))
+        )
     elif data.startswith("mail:retry:"):
         job_id = int(data.split(":")[2])
         with connect() as db:
@@ -1535,58 +1576,6 @@ def callbacks(call):
         except Exception:
             pass
 
-# ---------------- PERSISTENT SIDE MENU ----------------
-
-@bot.message_handler(func=lambda m: bool(m.from_user and m.from_user.id not in pending_actions and (m.text or "").strip() in {
-    "🏠 Main Menu", "🎮 Play Games", "🎁 Daily Bonus", "👤 My Profile",
-    "👥 Refer & Earn", "🏦 Withdraw", "🛡 Admin Panel"
-}), content_types=["text"])
-def handle_side_menu(message):
-    uid = message.from_user.id
-    chat_id = message.chat.id
-    choice = (message.text or "").strip()
-    update_telegram_profile(message.from_user)
-    if is_banned(uid):
-        bot.send_message(chat_id, "⛔ Your account is restricted. Please contact support.")
-    elif choice == "🏠 Main Menu":
-        bot.send_message(chat_id, welcome_text(uid), parse_mode="HTML", reply_markup=side_menu(uid))
-        bot.send_message(chat_id, "👇 Choose an option:", reply_markup=main_menu())
-    elif choice == "🎮 Play Games":
-        bot.send_message(chat_id, "🎮 <b>MYSTERY GAMES</b>\nChoose a game to begin.", parse_mode="HTML", reply_markup=game_menu())
-    elif choice == "🎁 Daily Bonus":
-        daily_bonus = get_int_setting("daily_bonus", DAILY_BONUS, 0, 100000000)
-        today = datetime.now(PH_TIMEZONE).date().isoformat()
-        with connect() as db:
-            cur = db.execute("UPDATE users SET points=points+?, daily_claim_date=? WHERE user_id=? AND daily_claim_date IS DISTINCT FROM ?", (daily_bonus, today, uid, today))
-            already_claimed = cur.rowcount != 1
-            row = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()
-            balance = row[0] if row else 0
-        if already_claimed:
-            bot.send_message(chat_id, f"🎁 You already claimed today's bonus.\nBalance: {balance:,} MP", reply_markup=back_to_home_menu())
-        else:
-            bot.send_message(chat_id, f"🎉 Daily bonus claimed: +{daily_bonus} MP\nBalance: {balance:,} MP", reply_markup=back_to_home_menu())
-    elif choice == "👤 My Profile":
-        bot.send_message(chat_id, profile_text(uid, message.from_user.first_name, message.from_user.username), parse_mode="HTML", reply_markup=back_to_home_menu())
-    elif choice == "👥 Refer & Earn":
-        bot.send_message(chat_id, referral_text(uid), parse_mode="HTML", reply_markup=referral_share_keyboard(uid))
-    elif choice == "🏦 Withdraw":
-        points = get_user(uid)
-        with connect() as db:
-            pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'", (uid,)).fetchone()
-        if pending:
-            bot.send_message(chat_id, "⏳ You already have a pending withdrawal.")
-        elif points < get_min_withdrawal():
-            bot.send_message(chat_id, f"🏦 Minimum: {get_min_withdrawal():,} MP (₱{cash_value(get_min_withdrawal()):,.2f})\nYour balance: {points:,} MP")
-        else:
-            pending_actions[uid] = {"step": "amount"}
-            bot.send_message(chat_id, f"🏦 Send the amount of points you want to withdraw.\nMinimum: {get_min_withdrawal():,} MP\nSend /cancel to stop.")
-    elif choice == "🛡 Admin Panel":
-        if is_admin(uid):
-            bot.send_message(chat_id, "🛡️ MYSTERYBOX 188 ADMIN PANEL", reply_markup=admin_menu())
-        else:
-            bot.send_message(chat_id, "⛔ Admin access only.")
-
-
 # ---------------- TEXT CONVERSATION STEPS ----------------
 
 @bot.message_handler(func=lambda m: bool(m.from_user and m.from_user.id in pending_actions), content_types=["text", "photo"])
@@ -1596,12 +1585,6 @@ def handle_pending_action(message):
     if not state:
         return
     incoming_text = (message.text or message.caption or "").strip()
-    side_menu_choices = {"🏠 Main Menu", "🎮 Play Games", "🎁 Daily Bonus", "👤 My Profile", "👥 Refer & Earn", "🏦 Withdraw", "🛡 Admin Panel"}
-    if incoming_text in side_menu_choices:
-        pending_actions.pop(uid, None)
-        bot.reply_to(message, "Previous action cancelled. Opening the menu…")
-        handle_side_menu(message)
-        return
     if incoming_text.lower() == "/cancel":
         pending_actions.pop(uid, None)
         bot.reply_to(message, "Cancelled.")
@@ -1831,5 +1814,18 @@ def resume_interrupted_broadcasts():
 
 
 resume_interrupted_broadcasts()
+
+# Telegram's native chat menu button (shown beside the message field).
+# Tapping it opens the bot command list; /menu displays the inline main menu.
+try:
+    bot.set_my_commands([
+        BotCommand("start", "Start MysteryBox 188"),
+        BotCommand("menu", "Open the main menu"),
+    ])
+    bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    print("Telegram Menu button and bot commands configured.")
+except Exception as exc:
+    print(f"Could not configure Telegram Menu button: {exc}")
+
 print("MysteryBox 188 bot is running...")
 bot.infinity_polling()
