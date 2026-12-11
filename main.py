@@ -2054,13 +2054,15 @@ def callbacks(call):
                 new_balance = get_user(target)
                 bot.send_message(
                     target,
-                    "❌ <b>WITHDRAWAL REQUEST NOT APPROVED</b>\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"🧾 Request ID: <b>#{wid}</b>\n"
-                    f"⭐ Returned points: <b>{points:,} MP</b>\n"
-                    f"💰 Updated wallet balance: <b>{new_balance:,} MP</b>\n\n"
-                    "Your points have been returned to your wallet. "
-                    "If you need clarification, please contact Player Support.",
+                    ("❌ <b>VOUCHER CLAIM NOT APPROVED</b>\nYour ₱1,000 voucher claim was rejected. You may submit your GCash details again."
+                     if payout_type == "voucher" else
+                     "❌ <b>WITHDRAWAL REQUEST NOT APPROVED</b>\n"
+                     "━━━━━━━━━━━━━━━━━━\n"
+                     f"🧾 Request ID: <b>#{wid}</b>\n"
+                     f"⭐ Returned points: <b>{points:,} MP</b>\n"
+                     f"💰 Updated wallet balance: <b>{new_balance:,} MP</b>\n\n"
+                     "Your points have been returned to your wallet. "
+                     "If you need clarification, please contact Player Support."),
                     parse_mode="HTML"
                 )
         except Exception:
