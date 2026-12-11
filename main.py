@@ -166,9 +166,6 @@ def game_answer():
     except ValueError as e:return auth_error(e)
     except Exception:return jsonify({"error":"Unable to record answer."}),500
 
-@app.post("/api/word/answer")
-def word_answer(): return game_answer()
-
 @app.get("/api/daily")
 def daily_status():
     try:
