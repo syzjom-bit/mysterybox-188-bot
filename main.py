@@ -269,6 +269,21 @@ def withdraw():
     except (ValueError,InvalidOperation) as e:return jsonify({"error":str(e)}),400
     except Exception:return jsonify({"error":"Unable to submit withdrawal."}),500
 
+@app.post("/api/admin/settings")
+def admin_settings():
+    try:
+        uid,_=auth()
+        if not admin(uid):return jsonify({"error":"Admin access required."}),403
+        d=request.get_json(silent=True) or {}
+        reward=Decimal(str(d.get("spin_reward","0"))).quantize(Decimal("0.01"))
+        if reward<0 or reward>Decimal("10000"):return jsonify({"error":"Spin reward must be between ₱0 and ₱10,000."}),400
+        with db() as c:
+            c.execute("INSERT INTO dana_settings(setting_key,setting_value) VALUES('spin_reward',%s) ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value",(str(reward),))
+        return jsonify({"saved":True,"spin_reward":float(reward)})
+    except ValueError as e:return auth_error(e)
+    except (InvalidOperation,TypeError):return jsonify({"error":"Enter a valid spin reward."}),400
+    except Exception:return jsonify({"error":"Unable to save settings."}),500
+
 @app.get("/api/admin/overview")
 def admin_overview():
     try:
