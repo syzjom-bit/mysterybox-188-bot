@@ -91,6 +91,7 @@ def setup():
                 points BIGINT NOT NULL DEFAULT 0,
                 referred_by BIGINT DEFAULT NULL,
                 daily_claim_date TEXT,
+                daily_spin_date TEXT,
                 referral_rewarded INTEGER NOT NULL DEFAULT 0,
                 username TEXT,
                 first_name TEXT,
@@ -127,6 +128,7 @@ def setup():
         # Add every column used by current handlers to older installations.
         db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT")
         db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_claim_date TEXT")
+        db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_spin_date TEXT")
         db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded INTEGER NOT NULL DEFAULT 0")
         db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
         db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name TEXT")
@@ -445,7 +447,7 @@ def main_menu():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
         InlineKeyboardButton("🎮 PLAY GAMES", callback_data="games"),
-        InlineKeyboardButton("🎁 DAILY BONUS", callback_data="daily"),
+        InlineKeyboardButton("🎡 DAILY SPIN", callback_data="daily"),
         InlineKeyboardButton("👤 MY PROFILE", callback_data="profile"),
         InlineKeyboardButton("👥 REFER & EARN", callback_data="refer"),
         InlineKeyboardButton("🏦 WITHDRAW", callback_data="withdraw"),
@@ -1391,21 +1393,48 @@ def callbacks(call):
                 parse_mode="HTML"
             )
     elif data == "daily":
-        daily_bonus = get_int_setting("daily_bonus", DAILY_BONUS, 0, 100000000)
         today = datetime.now(PH_TIMEZONE).date().isoformat()
+        spin_base = get_int_setting("daily_bonus", DAILY_BONUS, 0, 100000000)
+        with connect() as db:
+            row = db.execute("SELECT daily_spin_date,points FROM users WHERE user_id=?", (uid,)).fetchone()
+        last_spin, balance = row if row else (None, 0)
+        if last_spin == today:
+            show_page(call, "🎡 <b>DAILY SPIN</b>\\n━━━━━━━━━━━━━━━━━━\\nYou have already used your spin today. Come back tomorrow!\\n\\n⭐ Balance: <b>{:,} MP</b>".format(balance), back_to_home_menu())
+        else:
+            kb = InlineKeyboardMarkup(row_width=1)
+            kb.add(InlineKeyboardButton("🎡 SPIN NOW", callback_data="spin:roll"))
+            kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
+            spin_text = (
+                "🎡 <b>MYSTERY DAILY SPIN</b>\\n━━━━━━━━━━━━━━━━━━\\n"
+                "One free spin every day!\\n\\n"
+                f"🎁 Possible prizes (base reward: <b>{spin_base:,} MP</b>):\\n"
+                f"• 0 MP — 10%\\n• {spin_base:,} MP — 45%\\n"
+                f"• {spin_base * 2:,} MP — 30%\\n• {spin_base * 5:,} MP — 12%\\n"
+                f"• {spin_base * 10:,} MP — 3%\\n\\n"
+                "One free spin per Philippines calendar day. Tap below when ready."
+            )
+            show_page(call, spin_text, kb)
+    elif data == "spin:roll":
+        today = datetime.now(PH_TIMEZONE).date().isoformat()
+        base = get_int_setting("daily_bonus", DAILY_BONUS, 0, 100000000)
+        prizes = [(0, 10), (base, 45), (base * 2, 30), (base * 5, 12), (base * 10, 3)]
+        ticket = random.randint(1, 100)
+        prize = next(amount for amount, chance in prizes if (ticket := ticket - chance) <= 0)
         with connect() as db:
             cur = db.execute(
-                "UPDATE users SET points=points+?, daily_claim_date=? "
-                "WHERE user_id=? AND daily_claim_date IS DISTINCT FROM ?",
-                (daily_bonus, today, uid, today)
+                "UPDATE users SET points=points+?, daily_spin_date=? "
+                "WHERE user_id=? AND daily_spin_date IS DISTINCT FROM ?",
+                (prize, today, uid, today)
             )
-            already_claimed = cur.rowcount != 1
+            spun = cur.rowcount == 1
             balance_row = db.execute("SELECT points FROM users WHERE user_id=?", (uid,)).fetchone()
             balance = balance_row[0] if balance_row else 0
-        if already_claimed:
-            bot.send_message(chat_id, f"🎁 <b>DAILY BONUS</b>\n\nYou have already claimed today's bonus.\nCome back tomorrow for another {daily_bonus} Mystery Points!\n\n⭐ Current balance: <b>{balance:,} MP</b>", parse_mode="HTML", reply_markup=back_to_home_menu())
+        if not spun:
+            bot.answer_callback_query(call.id, "You already used today's spin.", show_alert=True)
+            show_page(call, "🎡 <b>DAILY SPIN</b>\\n\\nYou have already used your free spin today. Come back tomorrow!\\n\\n⭐ Balance: <b>{:,} MP</b>".format(balance), back_to_home_menu())
         else:
-            bot.send_message(chat_id, f"🎉 <b>DAILY BONUS CLAIMED!</b>\n\nYou received <b>+{daily_bonus} Mystery Points</b>.\n\n⭐ New balance: <b>{balance:,} MP</b>\n💵 Cash value: <b>₱{cash_value(balance):,.2f}</b>\n\nCome back tomorrow for your next bonus!", parse_mode="HTML", reply_markup=back_to_home_menu())
+            bot.answer_callback_query(call.id, "Your spin result is ready!")
+            show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\\n━━━━━━━━━━━━━━━━━━\\n🎁 You won: <b>+{:,} MP</b>\\n\\n⭐ New balance: <b>{:,} MP</b>\\n💵 Cash value: <b>₱{:,.2f}</b>\\n\\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
     elif data == "promotions":
         bot.send_message(chat_id, "📢 <b>PROMOTIONS</b>\n\nNo promotions available right now. Stay tuned for upcoming rewards!", parse_mode="HTML")
     elif data == "support":
