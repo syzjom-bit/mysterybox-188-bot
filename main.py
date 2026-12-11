@@ -57,6 +57,7 @@ def setup():
           id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL,game TEXT NOT NULL,
           question TEXT NOT NULL,options JSONB NOT NULL,answer_index INT NOT NULL,
           completed BOOLEAN NOT NULL DEFAULT FALSE,created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)""")
+        c.execute("ALTER TABLE dana_game_rounds ADD COLUMN IF NOT EXISTS reward_amount NUMERIC(14,2) NOT NULL DEFAULT 0")
         c.execute("""CREATE TABLE IF NOT EXISTS dana_daily_claims(
           user_id BIGINT NOT NULL,claim_date TEXT NOT NULL,reward NUMERIC(14,2) NOT NULL,
           PRIMARY KEY(user_id,claim_date))""")
@@ -133,6 +134,24 @@ def api_me():
     except ValueError as e: return auth_error(e)
     except Exception: return jsonify({"error":"Unable to load your DanaPlus profile."}),500
 
+@app.get("/api/activity")
+def activity():
+    try:
+        uid,_=auth(); items=[]
+        with db() as c:
+            ws=c.execute("SELECT id,amount_pesos,status,created_at FROM withdrawals WHERE user_id=%s ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
+            ds=c.execute("SELECT claim_date,reward FROM dana_daily_claims WHERE user_id=%s ORDER BY claim_date DESC LIMIT 30",(uid,)).fetchall()
+            ss=c.execute("SELECT claim_date,reward,created_at FROM dana_spin_claims WHERE user_id=%s ORDER BY created_at DESC LIMIT 30",(uid,)).fetchall()
+            gs=c.execute("SELECT id,completed,reward_amount,created_at FROM dana_game_rounds WHERE user_id=%s AND completed=TRUE ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
+        for x in ws:items.append({"type":"Withdrawal","amount":float(x[1] or 0),"status":x[2],"date":x[3].isoformat() if x[3] else ""})
+        for x in ds:items.append({"type":"Daily check-in","amount":float(x[1] or 0),"status":"Completed","date":x[0]})
+        for x in ss:items.append({"type":"Lucky Spin","amount":float(x[1] or 0),"status":"Completed","date":x[2].isoformat() if x[2] else x[0]})
+        for x in gs:items.append({"type":"Guess the Flag","amount":float(x[2] or 0),"status":"Completed","date":x[3].isoformat() if x[3] else ""})
+        items.sort(key=lambda x:x["date"],reverse=True)
+        return jsonify({"activity":items[:50]})
+    except ValueError as e:return auth_error(e)
+    except Exception:return jsonify({"error":"Unable to load activity."}),500
+
 @app.get("/api/leaderboard")
 def leaderboard():
     try:
@@ -185,7 +204,7 @@ def game_answer():
             opts=row[1] if isinstance(row[1],list) else json.loads(row[1])
             if choice<0 or choice>=len(opts):return jsonify({"error":"Invalid answer."}),400
             correct=choice==row[2]; reward=Decimal(setting("game_reward","1.00")) if correct else Decimal("0")
-            c.execute("UPDATE dana_game_rounds SET completed=TRUE WHERE id=%s",(rid,))
+            c.execute("UPDATE dana_game_rounds SET completed=TRUE,reward_amount=%s WHERE id=%s",(reward,rid))
             if correct:c.execute("UPDATE users SET balance_pesos=balance_pesos+%s WHERE user_id=%s",(reward,uid))
             bal=c.execute("SELECT balance_pesos FROM users WHERE user_id=%s",(uid,)).fetchone()[0]
         return jsonify({"correct":correct,"reward":float(reward),"points":0,"balance_pesos":float(bal),"message":"Correct answer!" if correct else "Try again!"})
