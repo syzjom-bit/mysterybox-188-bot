@@ -156,7 +156,7 @@ def api_stats():
               UNION SELECT user_id FROM dana_spin_events WHERE created_at >= %s
               UNION SELECT user_id FROM dana_game_rounds WHERE completed=TRUE AND created_at >= %s
               UNION SELECT user_id FROM withdrawals WHERE created_at >= %s
-            ) active""",(month_start.date(),month_start,month_start,month_start)).fetchone()
+            ) active""",(month_start.date().isoformat(),month_start,month_start,month_start)).fetchone()
         return jsonify({"active_this_month":int(row[0] or 0),
                         "definition":"Unique members with a verified check-in, spin, completed game, or withdrawal this month."})
     except ValueError as e: return auth_error(e)
