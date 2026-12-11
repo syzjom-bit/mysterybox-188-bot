@@ -132,6 +132,7 @@ def api_me():
           "referral_earnings":float(earned or 0),"referral_link":f"https://t.me/{bot.get_me().username}?start={uid}",
           "is_admin":admin(uid),"min_withdrawal":float(setting("min_withdrawal","100")),
           "member_since":r[6].strftime("%b %Y") if r[6] else "",
+          "total_earned":float((r[1] or 0)+earned),
           "total_withdrawn":float(earned or 0),
           "withdrawals":[{"id":x[0],"amount_pesos":float(x[1] or 0),"status":x[2],"created_at":x[3].isoformat() if x[3] else ""} for x in withdrawals]})
     except ValueError as e: return auth_error(e)
