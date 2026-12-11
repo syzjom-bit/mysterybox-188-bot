@@ -1105,8 +1105,8 @@ def welcome_text(user_id):
     get_user(user_id)  # Ensure the existing account is ready before opening the Mini App.
     return (
         "🎁 <b>WELCOME TO MYSTERYBOX 188!</b>\n"
-        "Your games, Mystery Points, referrals, Daily Spin and withdrawals are now in one place.\n\n"
-        "🚀 Tap <b>OPEN MYSTERYBOX 188</b> below to enter your personal Mini App.\n\n"
+        "Your Mystery Box collection, MP wallet, referrals and rewards are all in one place.\n\n"
+        "🚀 Tap <b>OPEN MYSTERYBOX 188</b> below to enter your personal rewards app.\n\n"
         "📣 Important announcements and promotional messages will still appear here in Telegram."
     )
 
