@@ -2861,6 +2861,46 @@ def miniapp_admin_referrals():
     except Exception:
         return jsonify({"error":"Unable to load referral records."}),500
 
+@web_app.post("/api/admin/referrals/<int:invitee_id>/verify")
+def miniapp_admin_verify_referral(invitee_id):
+    try:
+        admin_id=_require_miniapp_admin()
+        with connect() as db:
+            invitee=db.execute(
+                "SELECT referred_by,referral_rewarded FROM users WHERE user_id=? FOR UPDATE",
+                (invitee_id,)
+            ).fetchone()
+            if not invitee or not invitee[0]:
+                return jsonify({"error":"Referral record not found."}),404
+            if invitee[0]==invitee_id:
+                return jsonify({"error":"Self-referrals cannot be verified."}),400
+            if invitee[1]:
+                box=db.execute("SELECT id,status FROM mystery_boxes WHERE source_invitee_id=?",(invitee_id,)).fetchone()
+                return jsonify({"verified":True,"already_verified":True,"box_id":box[0] if box else None,"box_status":box[1] if box else None})
+            db.execute("UPDATE users SET referral_rewarded=1 WHERE user_id=? AND referral_rewarded=0",(invitee_id,))
+            cur=db.execute(
+                "INSERT INTO mystery_boxes(owner_id,source_invitee_id,box_type,status) "
+                "VALUES(?,?,'referral','unopened') ON CONFLICT(source_invitee_id) DO NOTHING RETURNING id",
+                (invitee[0],invitee_id)
+            )
+            box=cur.fetchone()
+            box_id=box[0] if box else None
+            owner=db.execute("SELECT points,first_name FROM users WHERE user_id=?",(invitee[0],)).fetchone()
+        try:
+            bot.send_message(invitee[0],
+                "🎁 <b>YOUR REFERRAL HAS BEEN VERIFIED!</b>\n"
+                "A Mystery Box has been added to your Box Collection. Open it in MysteryBox 188 to reveal 100–500 MP.",
+                parse_mode="HTML",reply_markup=main_menu())
+        except Exception:
+            pass
+        return jsonify({"verified":True,"box_id":box_id,"owner_id":invitee[0]})
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to verify referral."}),500
+
 @web_app.get("/api/admin/withdrawals")
 def miniapp_admin_withdrawals():
     try:
