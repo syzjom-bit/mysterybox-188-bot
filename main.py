@@ -259,14 +259,19 @@ def save_payment_method():
     try:
         uid,_=auth(); d=request.get_json(silent=True) or {}
         name=str(d.get("account_name","")).strip()
-        number="".join(ch for ch in str(d.get("account_number","")) if ch.isdigit())
-        if len(name)<2 or len(name)>80:return jsonify({"error":"Enter a valid GCash account name."}),400
-        if len(number)!=11 or not number.startswith("09"):return jsonify({"error":"Enter a valid GCash mobile number."}),400
+        method=str(d.get("method","GCash")).strip()
+        number="".join(ch for ch in str(d.get("account_number","")) if ch.isalnum())
+        allowed={"GCash","Maya","BDO","BPI","Metrobank","UnionBank","LandBank","Other Bank"}
+        if method not in allowed:return jsonify({"error":"Choose a supported payout method."}),400
+        if len(name)<2 or len(name)>80:return jsonify({"error":"Enter a valid account name."}),400
+        if method in ("GCash","Maya"):
+            if len(number)!=11 or not number.startswith("09"):return jsonify({"error":"Enter a valid 11-digit mobile number."}),400
+        elif len(number)<6 or len(number)>24:return jsonify({"error":"Enter a valid bank account number."}),400
         with db() as c:
             c.execute("""INSERT INTO dana_payment_methods(user_id,method,account_name,account_number)
-              VALUES(%s,'GCash',%s,%s) ON CONFLICT(user_id) DO UPDATE SET
-              method='GCash',account_name=EXCLUDED.account_name,account_number=EXCLUDED.account_number,updated_at=CURRENT_TIMESTAMP""",(uid,name,number))
-        return jsonify({"saved":True,"method":"GCash"})
+              VALUES(%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET
+              method=EXCLUDED.method,account_name=EXCLUDED.account_name,account_number=EXCLUDED.account_number,updated_at=CURRENT_TIMESTAMP""",(uid,method,name,number))
+        return jsonify({"saved":True,"method":method})
     except ValueError as e:return auth_error(e)
     except Exception:return jsonify({"error":"Unable to save payment method."}),500
 
