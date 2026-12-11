@@ -2449,6 +2449,9 @@ def miniapp_boxes():
 def miniapp_open_referral_box(box_id):
     try:
         uid, _ = _miniapp_user()
+        allowed, valid_referrals = word_scramble_access(uid)
+        if not allowed:
+            return jsonify({"error":f"Mystery Box opening is locked. Admins and members with 5 verified invites can open boxes. Your progress: {valid_referrals}/5."}),403
         minimum = get_int_setting("referral_box_min",100,100,500000)
         maximum = get_int_setting("referral_box_max",500,100,500000)
         if maximum < minimum:
