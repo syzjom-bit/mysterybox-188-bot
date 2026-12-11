@@ -244,6 +244,9 @@ with connect() as db:
     db.execute("""CREATE TABLE IF NOT EXISTS claw_plays (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, credit_id BIGINT NOT NULL UNIQUE REFERENCES claw_credits(id), reward_mp BIGINT NOT NULL DEFAULT 0, voucher_won BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
     db.execute("""CREATE TABLE IF NOT EXISTS claw_voucher_winner (id INTEGER PRIMARY KEY CHECK(id=1), user_id BIGINT REFERENCES users(user_id), play_id BIGINT REFERENCES claw_plays(id), claimed BOOLEAN NOT NULL DEFAULT FALSE, withdrawal_id BIGINT, won_at TIMESTAMPTZ)""")
     db.execute("INSERT INTO claw_voucher_winner(id) VALUES(1) ON CONFLICT(id) DO NOTHING")
+    # Backfill one claw for each referral already verified before this feature launched.
+    # The unique invitee constraint makes this safe to run on every deployment.
+    db.execute("INSERT INTO claw_credits(owner_id,source_invitee_id,status) SELECT referred_by,user_id,'available' FROM users WHERE referral_rewarded=1 AND referred_by IS NOT NULL ON CONFLICT(source_invitee_id) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_min','100') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_max','200') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("UPDATE app_settings SET setting_value='200' WHERE setting_key='referral_box_max' AND setting_value='500'")
@@ -3005,7 +3008,7 @@ def miniapp_admin_withdrawals():
             if status=="All":
                 rows=db.execute("SELECT w.id,w.user_id,w.points,w.status,w.payout_details,w.created_at,u.username,u.first_name,w.payout_type,w.voucher_amount FROM withdrawals w LEFT JOIN users u ON u.user_id=w.user_id ORDER BY w.id DESC LIMIT 100").fetchall()
             else:
-                rows=db.execute("SELECT w.id,w.user_id,w.points,w.status,w.payout_details,w.created_at,u.username,u.first_name FROM withdrawals w LEFT JOIN users u ON u.user_id=w.user_id WHERE w.status=? ORDER BY w.id DESC LIMIT 100",(status,)).fetchall()
+                rows=db.execute("SELECT w.id,w.user_id,w.points,w.status,w.payout_details,w.created_at,u.username,u.first_name,w.payout_type,w.voucher_amount FROM withdrawals w LEFT JOIN users u ON u.user_id=w.user_id WHERE w.status=? ORDER BY w.id DESC LIMIT 100",(status,)).fetchall()
         return jsonify({"withdrawals":[{"id":x[0],"user_id":x[1],"points":x[2],"status":x[3],"payout_details":x[4] or "","date":x[5].strftime("%b %d, %Y %I:%M %p") if x[5] else "","username":x[6] or "","name":x[7] or "Player","payout_type":x[8] or "mp","voucher_amount":x[9] or 0} for x in rows]})
     except PermissionError as e:
         return jsonify({"error":str(e)}),403
