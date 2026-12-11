@@ -157,6 +157,22 @@ with connect() as db:
     db.execute("UPDATE app_settings SET setting_value='5' WHERE setting_key='challenge_referrals' AND setting_value='10'")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('daily_bonus','5') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('game_reward','50') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("""CREATE TABLE IF NOT EXISTS word_scramble_rounds (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        answer TEXT NOT NULL,
+        options JSONB NOT NULL,
+        completed BOOLEAN NOT NULL DEFAULT FALSE,
+        is_correct BOOLEAN,
+        reward BIGINT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS word_scramble_jackpot (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        claimed_by BIGINT REFERENCES users(user_id),
+        claimed_at TIMESTAMPTZ
+    )""")
+    db.execute("INSERT INTO word_scramble_jackpot(id) VALUES(1) ON CONFLICT(id) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_reward','100') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('challenge_enabled','1') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("""CREATE TABLE IF NOT EXISTS mystery188_progress (
@@ -540,11 +556,126 @@ def show_page(call, text, reply_markup=None, disable_web_page_preview=True):
             disable_web_page_preview=disable_web_page_preview
         )
 
+
+WORD_SCRAMBLE_BANK = [
+    ("PLANET", "A world that orbits a star."),
+    ("PUZZLE", "A game or problem that tests your thinking."),
+    ("GARDEN", "A place where flowers and plants grow."),
+    ("ORANGE", "A citrus fruit and a color."),
+    ("BRIDGE", "A structure built to cross a river or road."),
+    ("MARKET", "A place where people buy and sell goods."),
+    ("CAMERA", "A device used to take photographs."),
+    ("POCKET", "A small pouch sewn into clothing."),
+    ("JUNGLE", "A dense tropical forest."),
+    ("ROCKET", "A vehicle designed to travel into space."),
+    ("SILVER", "A precious shiny metal."),
+    ("BOTTLE", "A container used for liquids."),
+    ("ISLAND", "Land surrounded by water."),
+    ("PLANET", "A large object that orbits a star."),
+    ("CASTLE", "A large fortified building."),
+    ("WINDOW", "An opening in a wall, usually with glass."),
+    ("KITTEN", "A young cat."),
+    ("TURTLE", "A reptile with a protective shell."),
+    ("BANANA", "A long yellow fruit."),
+    ("SCHOOL", "A place where students learn.")
+]
+
+def start_word_scramble(user_id, chat_id):
+    word, hint = random.choice(WORD_SCRAMBLE_BANK)
+    letters = list(word)
+    for _ in range(8):
+        random.shuffle(letters)
+        if "".join(letters) != word:
+            break
+    scrambled = "".join(letters)
+    distractors = random.sample([w for w, _ in WORD_SCRAMBLE_BANK if w != word], 3)
+    options = distractors + [word]
+    random.shuffle(options)
+    with connect() as db:
+        row = db.execute(
+            "INSERT INTO word_scramble_rounds(user_id,answer,options) VALUES(?,?,?) RETURNING id",
+            (user_id, word, json.dumps(options))
+        ).fetchone()
+    rid = row[0]
+    kb = InlineKeyboardMarkup(row_width=2)
+    for i, option in enumerate(options):
+        kb.add(InlineKeyboardButton(option, callback_data=f"word:answer:{rid}:{i}"))
+    kb.add(InlineKeyboardButton("🔄 NEW WORD", callback_data="word:next"))
+    kb.add(InlineKeyboardButton("🎮 OTHER GAMES", callback_data="games"))
+    with connect() as db:
+        jackpot = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1").fetchone()
+    jackpot_text = "🏆 3,000 MP jackpot: already claimed" if jackpot and jackpot[0] else "🏆 3,000 MP jackpot: 1% chance per correct answer"
+    bot.send_message(
+        chat_id,
+        "🔤 <b>WORD SCRAMBLE</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"Unscramble the letters: <b>{scrambled}</b>\n"
+        f"💡 Hint: {html.escape(hint)}\n\n"
+        "Choose the correct word below.\n"
+        "⭐ Correct answers earn random Mystery Points.\n"
+        f"{jackpot_text}",
+        parse_mode="HTML", reply_markup=kb
+    )
+
+def answer_word_scramble(user_id, chat_id, round_id, choice):
+    with connect() as db:
+        row = db.execute(
+            "SELECT answer,options,completed FROM word_scramble_rounds WHERE id=? AND user_id=? FOR UPDATE",
+            (round_id, user_id)
+        ).fetchone()
+        if not row or row[2]:
+            return
+        answer, options, completed = row
+        if isinstance(options, str):
+            options = json.loads(options)
+        correct = 0 <= choice < len(options) and options[choice] == answer
+        reward = 0
+        jackpot_won = False
+        if correct:
+            jackpot = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1 FOR UPDATE").fetchone()
+            if jackpot and jackpot[0] is None and random.randint(1, 100) == 1:
+                reward = 3000
+                jackpot_won = True
+                db.execute(
+                    "UPDATE word_scramble_jackpot SET claimed_by=?,claimed_at=CURRENT_TIMESTAMP WHERE id=1 AND claimed_by IS NULL",
+                    (user_id,)
+                )
+            else:
+                reward = random.randint(10, 50) if jackpot and jackpot[0] is None else random.randint(10, 100)
+            db.execute(
+                "UPDATE word_scramble_rounds SET completed=TRUE,is_correct=TRUE,reward=? WHERE id=?",
+                (reward, round_id)
+            )
+            db.execute("UPDATE users SET points=points+? WHERE user_id=?", (reward, user_id))
+        else:
+            db.execute(
+                "UPDATE word_scramble_rounds SET completed=TRUE,is_correct=FALSE,reward=0 WHERE id=?",
+                (round_id,)
+            )
+        balance = db.execute("SELECT points FROM users WHERE user_id=?", (user_id,)).fetchone()[0]
+        jackpot_claimed = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1").fetchone()[0] is not None
+    if correct:
+        result = (
+            "🎉 <b>JACKPOT WINNER!</b>\n🏆 You are the one and only player to claim the <b>3,000 MP</b> jackpot!"
+            if jackpot_won else f"✅ <b>CORRECT!</b>\n⭐ You earned <b>+{reward:,} MP</b>!"
+        )
+    else:
+        result = f"❌ <b>NOT QUITE!</b>\nCorrect answer: <b>{html.escape(answer)}</b>\nNo points awarded."
+    result += f"\n\n💰 Wallet balance: <b>{balance:,} MP</b>"
+    if jackpot_claimed:
+        result += "\n🏆 The 3,000 MP jackpot has been claimed. Future correct answers earn 10–100 MP."
+    else:
+        result += "\n🎯 The 3,000 MP jackpot is still available with a 1% chance per correct answer."
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("➡️ NEXT WORD", callback_data="word:next"))
+    kb.add(InlineKeyboardButton("🎮 OTHER GAMES", callback_data="games"))
+    bot.send_message(chat_id, result, parse_mode="HTML", reply_markup=kb)
+
 def game_menu():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
         InlineKeyboardButton("🖼️ MYSTERY PICTURE", callback_data="picture"),
         InlineKeyboardButton("😀 EMOJI DECODE", callback_data="emoji"),
+        InlineKeyboardButton("🔤 WORD SCRAMBLE", callback_data="word:menu"),
         InlineKeyboardButton("🏆 MYSTERY CHALLENGE 188", callback_data="m188:menu"),
         InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home")
     )
@@ -1393,6 +1524,27 @@ def callbacks(call):
         if referral_rewarded:
             result += "\n\n🎉 Your inviter has now received their referral reward!"
         bot.send_message(chat_id, result, parse_mode="HTML", reply_markup=after_game_menu(game))
+    elif data == "word:menu":
+        with connect() as db:
+            jackpot = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1").fetchone()
+        status = "already claimed" if jackpot and jackpot[0] else "still available — 1% chance per correct answer"
+        show_page(
+            call,
+            "🔤 <b>WORD SCRAMBLE</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "Unscramble letters and choose the correct word.\n"
+            "⭐ Every correct answer earns random MP.\n"
+            f"🏆 3,000 MP one-time jackpot: <b>{status}</b>\n\n"
+            "Before the jackpot is claimed: 10–50 MP per correct answer.\n"
+            "After it is claimed: 10–100 MP per correct answer.\n"
+            "The jackpot can be won by one player only.",
+            InlineKeyboardMarkup().add(InlineKeyboardButton("▶️ PLAY WORD SCRAMBLE", callback_data="word:next"))
+        )
+    elif data == "word:next":
+        start_word_scramble(uid, chat_id)
+    elif data.startswith("word:answer:"):
+        parts = data.split(":")
+        if len(parts) == 4 and parts[2].isdigit() and parts[3].isdigit():
+            answer_word_scramble(uid, chat_id, int(parts[2]), int(parts[3]))
     elif data == "m188:menu":
         show_page(call, challenge_menu_text(uid), challenge_menu_keyboard(uid))
     elif data == "m188:continue":
