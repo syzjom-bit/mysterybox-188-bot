@@ -2623,5 +2623,15 @@ def _run_miniapp_server():
 
 threading.Thread(target=_run_miniapp_server,daemon=True,name="miniapp-web").start()
 
+if MINI_APP_URL:
+    try:
+        bot.set_chat_menu_button(
+            menu_button=telebot.types.MenuButtonWebApp(
+                text="Open App",
+                web_app=telebot.types.WebAppInfo(url=MINI_APP_URL)
+            )
+        )
+    except Exception as exc:
+        print(f"Mini App menu button setup skipped: {exc}")
 
 bot.infinity_polling()
