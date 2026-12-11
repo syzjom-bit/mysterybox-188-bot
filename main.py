@@ -2491,6 +2491,7 @@ def miniapp_open_referral_box(box_id):
 
 @web_app.post("/api/game/start")
 def miniapp_game_start():
+    return jsonify({"error":"This game has been retired. Mystery Box is the only active game."}),410
     try:
         uid, _ = _miniapp_user()
         data = request.get_json(silent=True) or {}
@@ -2528,6 +2529,7 @@ def miniapp_game_start():
 
 @web_app.post("/api/game/answer")
 def miniapp_game_answer():
+    return jsonify({"error":"This game has been retired. Mystery Box is the only active game."}),410
     try:
         uid, _ = _miniapp_user()
         data = request.get_json(silent=True) or {}
@@ -2557,6 +2559,7 @@ def miniapp_game_answer():
 
 @web_app.post("/api/word/answer")
 def miniapp_word_answer():
+    return jsonify({"error":"This game has been retired. Mystery Box is the only active game."}),410
     try:
         uid, _ = _miniapp_user()
         allowed, valid = word_scramble_access(uid)
@@ -2617,6 +2620,7 @@ def miniapp_challenge_start():
 
 @web_app.post("/api/challenge/answer")
 def miniapp_challenge_answer():
+    return jsonify({"error":"This game has been retired. Mystery Box is the only active game."}),410
     try:
         uid, _ = _miniapp_user()
         if not challenge_unlocked(uid):
