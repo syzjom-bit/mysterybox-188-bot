@@ -443,6 +443,66 @@ _broadcast_worker_locks_guard = threading.Lock()
 
 # ---------------- MENUS ----------------
 
+
+def make_daily_spin_animation(prize_index, base_reward):
+    """Create a weighted prize-wheel GIF that lands on the server-selected prize."""
+    from PIL import Image, ImageDraw, ImageFont
+    import math
+    from io import BytesIO
+
+    weights = [10, 45, 30, 12, 3]
+    amounts = [0, base_reward, base_reward * 2, base_reward * 5, base_reward * 10]
+    labels = [f"{amount:,} MP" for amount in amounts]
+    colors = ["#F94144", "#F9C74F", "#43AA8B", "#577590", "#9B5DE5"]
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    try:
+        font = ImageFont.truetype(font_path, 18)
+        center_font = ImageFont.truetype(font_path, 17)
+    except OSError:
+        font = center_font = ImageFont.load_default()
+
+    starts, cursor = [], 0.0
+    for weight in weights:
+        starts.append(cursor)
+        cursor += 360.0 * weight / 100.0
+    end = starts[prize_index] + (starts[prize_index + 1] if prize_index < 4 else 360.0)
+    center_angle = (starts[prize_index] + end) / 2
+    travel = 5 * 360.0 + ((-90.0 - center_angle) % 360.0)
+
+    frames = []
+    cx = cy = 240
+    radius = 190
+    for frame_no in range(36):
+        t = frame_no / 35.0
+        rotation = travel * (1.0 - (1.0 - t) ** 3)
+        im = Image.new("RGB", (480, 480), "#101827")
+        draw = ImageDraw.Draw(im)
+        for i, start in enumerate(starts):
+            stop = starts[i + 1] if i < 4 else 360.0
+            draw.pieslice((cx-radius, cy-radius, cx+radius, cy+radius),
+                          start+rotation, stop+rotation,
+                          fill=colors[i], outline="white", width=4)
+            mid = math.radians((start+stop)/2 + rotation)
+            tx, ty = cx+math.cos(mid)*118, cy+math.sin(mid)*118
+            label = labels[i]
+            box = draw.textbbox((0, 0), label, font=font)
+            draw.text((tx-(box[2]-box[0])/2, ty-(box[3]-box[1])/2),
+                      label, font=font, fill="white", stroke_width=1, stroke_fill="#172033")
+        draw.ellipse((cx-40, cy-40, cx+40, cy+40), fill="#F8FAFC", outline="#111827", width=5)
+        box = draw.textbbox((0, 0), "SPIN", font=center_font)
+        draw.text((cx-(box[2]-box[0])/2, cy-(box[3]-box[1])/2),
+                  "SPIN", font=center_font, fill="#111827")
+        draw.polygon([(240, 34), (220, 0), (260, 0)], fill="white", outline="#111827")
+        draw.ellipse((cx-radius, cy-radius, cx+radius, cy+radius), outline="white", width=5)
+        frames.append(im)
+
+    output = BytesIO()
+    frames[0].save(output, format="GIF", save_all=True, append_images=frames[1:],
+                   duration=75, loop=1, optimize=True)
+    output.seek(0)
+    output.name = "mysterybox_daily_spin.gif"
+    return output
+
 def main_menu():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -1433,8 +1493,14 @@ def callbacks(call):
             bot.answer_callback_query(call.id, "You already used today's spin.", show_alert=True)
             show_page(call, "🎡 <b>DAILY SPIN</b>\n\nYou have already used your free spin today. Come back tomorrow!\n\n⭐ Balance: <b>{:,} MP</b>".format(balance), back_to_home_menu())
         else:
-            bot.answer_callback_query(call.id, "Your spin result is ready!")
-            show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\n━━━━━━━━━━━━━━━━━━\n🎁 You won: <b>+{:,} MP</b>\n\n⭐ New balance: <b>{:,} MP</b>\n💵 Cash value: <b>₱{:,.2f}</b>\n\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
+            bot.answer_callback_query(call.id, "Your prize is ready!")
+            prize_index = next(i for i, (amount, _) in enumerate(prizes) if amount == prize)
+            try:
+                animation = make_daily_spin_animation(prize_index, base)
+                bot.send_animation(chat_id, animation, caption="🎡 <b>DAILY SPIN</b> — Your wheel has stopped!", parse_mode="HTML")
+            except Exception as exc:
+                print(f"Daily spin animation error: {exc}")
+            show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\\n━━━━━━━━━━━━━━━━━━\\n🎁 You won: <b>+{:,} MP</b>\\n\\n⭐ New balance: <b>{:,} MP</b>\\n💵 Cash value: <b>₱{:,.2f}</b>\\n\\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
     elif data == "promotions":
         bot.send_message(chat_id, "📢 <b>PROMOTIONS</b>\n\nNo promotions available right now. Stay tuned for upcoming rewards!", parse_mode="HTML")
     elif data == "support":
