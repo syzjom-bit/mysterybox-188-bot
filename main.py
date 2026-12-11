@@ -2966,7 +2966,8 @@ def miniapp_admin_verify_referral(invitee_id):
                 reply_markup=main_menu()
             )
         except Exception:
-            pass    except PermissionError as e:
+            pass
+    except PermissionError as e:
         return jsonify({"error":str(e)}),403
     except ValueError as e:
         return _miniapp_auth_error(e)
