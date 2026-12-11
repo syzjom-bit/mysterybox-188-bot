@@ -549,6 +549,8 @@ def make_daily_spin_animation(prize_index, base_reward):
 
 def main_menu():
     kb = InlineKeyboardMarkup(row_width=2)
+    if MINI_APP_URL:
+        kb.add(InlineKeyboardButton("🚀 OPEN MYSTERYBOX MINI APP", web_app=telebot.types.WebAppInfo(url=MINI_APP_URL)))
     kb.add(
         InlineKeyboardButton("🎮 PLAY GAMES", callback_data="games"),
         InlineKeyboardButton("🎡 DAILY SPIN", callback_data="daily"),
