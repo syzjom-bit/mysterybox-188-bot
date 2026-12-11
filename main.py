@@ -2475,6 +2475,59 @@ def miniapp_word_answer():
     except Exception:
         return jsonify({"error":"Your answer could not be recorded. Please try again."}), 500
 
+
+@web_app.get("/api/challenge/start")
+def miniapp_challenge_start():
+    try:
+        uid, _ = _miniapp_user()
+        if not challenge_unlocked(uid):
+            return jsonify({"error":"Mystery Challenge 188 is locked. Complete 5 verified referrals first."}),403
+        with connect() as db:
+            db.execute("INSERT INTO mystery188_progress(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING",(uid,))
+            state=db.execute("SELECT next_round,completed,total_earned FROM mystery188_progress WHERE user_id=?",(uid,)).fetchone()
+        round_id, completed, earned = state
+        if completed or round_id > 188:
+            return jsonify({"completed":True,"round":188,"earned":earned})
+        q=MYSTERY188_QUESTIONS[round_id-1]
+        return jsonify({"completed":False,"round":round_id,"earned":earned,"category":q["category"],"question":q["question"],"options":q["options"]})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Challenge is unavailable right now."}),500
+
+@web_app.post("/api/challenge/answer")
+def miniapp_challenge_answer():
+    try:
+        uid, _ = _miniapp_user()
+        if not challenge_unlocked(uid):
+            return jsonify({"error":"Complete 5 verified referrals to unlock this challenge."}),403
+        data=request.get_json(silent=True) or {}
+        round_id, choice=int(data.get("round",0)),int(data.get("choice",-1))
+        if round_id<1 or round_id>188 or choice not in range(4):
+            return jsonify({"error":"Invalid answer."}),400
+        q=MYSTERY188_QUESTIONS[round_id-1]
+        correct=choice==q["correct"]
+        reward=random.choices([1,2,3,4,5],weights=[50,30,12,6,2],k=1)[0] if correct else 0
+        with connect() as db:
+            db.execute("INSERT INTO mystery188_progress(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING",(uid,))
+            state=db.execute("SELECT next_round,completed FROM mystery188_progress WHERE user_id=? FOR UPDATE",(uid,)).fetchone()
+            if not state or state[1] or state[0]!=round_id:
+                return jsonify({"error":"This round is already completed or is not the current round."}),409
+            cur=db.execute("INSERT INTO mystery188_answers(user_id,round_id,choice_index,is_correct,reward) VALUES(?,?,?,?,?) ON CONFLICT(user_id,round_id) DO NOTHING",(uid,round_id,choice,correct,reward))
+            if cur.rowcount!=1:
+                return jsonify({"error":"This round has already been answered."}),409
+            db.execute("UPDATE users SET points=points+? WHERE user_id=?",(reward,uid))
+            next_round=round_id+1
+            completed=next_round>188
+            db.execute("UPDATE mystery188_progress SET next_round=?,completed=?,total_earned=total_earned+?,completed_at=CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE user_id=?",(next_round,completed,reward,completed,uid))
+            earned=db.execute("SELECT total_earned FROM mystery188_progress WHERE user_id=?",(uid,)).fetchone()[0]
+            balance=db.execute("SELECT points FROM users WHERE user_id=?",(uid,)).fetchone()[0]
+        return jsonify({"correct":correct,"reward":reward,"earned":earned,"points":balance,"next_round":next_round,"completed":completed,"correct_answer":q["options"][q["correct"]]})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Your answer could not be recorded. Please try again."}),500
+
 @web_app.get("/api/daily")
 def miniapp_daily():
     try:
