@@ -101,7 +101,8 @@ def get_user(uid):
         total=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s",(uid,)).fetchone()[0]
         verified=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s AND referral_rewarded=1",(uid,)).fetchone()[0]
         earned=c.execute("SELECT COALESCE(SUM(amount_pesos),0) FROM withdrawals WHERE user_id=%s AND status='Paid'",(uid,)).fetchone()[0]
-    return r,total,verified,earned
+        withdrawals=c.execute("SELECT id,amount_pesos,status,created_at FROM withdrawals WHERE user_id=%s ORDER BY id DESC LIMIT 20",(uid,)).fetchall()
+    return r,total,verified,earned,withdrawals
 
 @app.get("/miniapp")
 @app.get("/miniapp/")
@@ -113,12 +114,13 @@ def health(): return jsonify({"status":"ok","service":"danaplus"})
 @app.get("/api/me")
 def api_me():
     try:
-        uid,u=auth(); r,total,verified,earned=get_user(uid)
+        uid,u=auth(); r,total,verified,earned,withdrawals=get_user(uid)
         return jsonify({"user_id":uid,"balance_pesos":float(r[1] or 0),"points":0,
           "username":r[2] or u.get("username"),"first_name":r[3] or u.get("first_name") or "Player",
           "last_name":r[4] or "","total_referrals":total,"valid_referrals":verified,
           "referral_earnings":float(earned or 0),"referral_link":f"https://t.me/{bot.get_me().username}?start={uid}",
-          "is_admin":admin(uid),"min_withdrawal":float(setting("min_withdrawal","100"))})
+          "is_admin":admin(uid),"min_withdrawal":float(setting("min_withdrawal","100")),
+          "withdrawals":[{"id":x[0],"amount_pesos":float(x[1] or 0),"status":x[2],"created_at":x[3].isoformat() if x[3] else ""} for x in withdrawals]})
     except ValueError as e: return auth_error(e)
     except Exception: return jsonify({"error":"Unable to load your DanaPlus profile."}),500
 
