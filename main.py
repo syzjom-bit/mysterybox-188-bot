@@ -127,9 +127,28 @@ def api_me():
           "last_name":r[4] or "","total_referrals":total,"valid_referrals":verified,
           "referral_earnings":float(earned or 0),"referral_link":f"https://t.me/{bot.get_me().username}?start={uid}",
           "is_admin":admin(uid),"min_withdrawal":float(setting("min_withdrawal","100")),
+          "member_since":r[6].strftime("%b %Y") if r[6] else "",
+          "total_withdrawn":float(earned or 0),
           "withdrawals":[{"id":x[0],"amount_pesos":float(x[1] or 0),"status":x[2],"created_at":x[3].isoformat() if x[3] else ""} for x in withdrawals]})
     except ValueError as e: return auth_error(e)
     except Exception: return jsonify({"error":"Unable to load your DanaPlus profile."}),500
+
+@app.get("/api/leaderboard")
+def leaderboard():
+    try:
+        uid,_=auth()
+        now=datetime.now(PH)
+        monday=(now-timedelta(days=now.weekday())).replace(hour=0,minute=0,second=0,microsecond=0)
+        with db() as c:
+            rows=c.execute("""SELECT u.user_id,COALESCE(u.first_name,u.username,'Player'),COUNT(*)
+              FROM users r JOIN users u ON u.user_id=r.referred_by
+              WHERE r.referral_rewarded=1 AND r.created_at >= %s
+              GROUP BY u.user_id,u.first_name,u.username
+              ORDER BY COUNT(*) DESC,u.user_id ASC LIMIT 10""",(monday,)).fetchall()
+            mine=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s AND referral_rewarded=1 AND created_at >= %s",(uid,monday)).fetchone()[0]
+        return jsonify({"my_weekly_invites":mine,"entries":[{"name":x[1],"count":x[2]} for x in rows]})
+    except ValueError as e:return auth_error(e)
+    except Exception:return jsonify({"error":"Unable to load the leaderboard."}),500
 
 @app.post("/api/game/start")
 def game_start():
