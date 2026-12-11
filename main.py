@@ -1991,10 +1991,10 @@ def callbacks(call):
         _, action, wid_text = data.split(":")
         wid = int(wid_text)
         with connect() as db:
-            row = db.execute("SELECT user_id,points,status FROM withdrawals WHERE id=?", (wid,)).fetchone()
+            row = db.execute("SELECT user_id,points,status,payout_type FROM withdrawals WHERE id=?", (wid,)).fetchone()
             if not row:
                 return
-            target, points, current_status = row
+            target, points, current_status, payout_type = row
             if action == "paid":
                 if current_status != "Approved":
                     bot.send_message(chat_id, "Only approved withdrawals can be marked paid.")
@@ -2025,7 +2025,10 @@ def callbacks(call):
                 if cur.rowcount != 1:
                     return
                 # Refund only if this request was successfully transitioned once.
-                db.execute("UPDATE users SET points=points+? WHERE user_id=?", (points, target))
+                if payout_type == "voucher":
+                    db.execute("UPDATE claw_voucher_winner SET claimed=FALSE,withdrawal_id=NULL WHERE id=1 AND user_id=?",(target,))
+                else:
+                    db.execute("UPDATE users SET points=points+? WHERE user_id=?", (points, target))
             else:
                 return
 
@@ -2035,15 +2038,14 @@ def callbacks(call):
             pass
         try:
             if action == "paid":
-                bot.send_message(target, f"💸 Withdrawal #{wid} has been marked as PAID by the administrator. Please check your GCash account.")
+                bot.send_message(target, (f"💸 Your ₱1,000 Robot Claw voucher claim #{wid} has been marked as PAID. Please check your GCash account." if payout_type == "voucher" else f"💸 Withdrawal #{wid} has been marked as PAID by the administrator. Please check your GCash account."))
             elif action == "approve":
                 bot.send_message(
                     target,
                     "✅ <b>WITHDRAWAL REQUEST APPROVED</b>\n"
                     "━━━━━━━━━━━━━━━━━━\n"
                     f"🧾 Request ID: <b>#{wid}</b>\n"
-                    f"⭐ Amount: <b>{points:,} MP</b>\n"
-                    f"💵 Cash value: <b>₱{points/POINTS_PER_PESO:,.2f}</b>\n\n"
+                    (f"🏆 Prize: <b>₱1,000 voucher</b>\n\n" if payout_type == "voucher" else f"⭐ Amount: <b>{points:,} MP</b>\n💵 Cash value: <b>₱{points/POINTS_PER_PESO:,.2f}</b>\n\n")
                     "Your request has been approved by the administrator. "
                     "Please wait for the payout confirmation. Approval does not mean the GCash transfer has already been sent.",
                     parse_mode="HTML"
@@ -2399,7 +2401,7 @@ def miniapp_me():
             picture_done = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=? AND game='picture'", (uid,)).fetchone()[0]
             emoji_done = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=? AND game='emoji'", (uid,)).fetchone()[0]
             earnings = db.execute("SELECT COALESCE(SUM(points),0) FROM referral_rewards WHERE inviter_id=?", (uid,)).fetchone()[0]
-            withdrawals = db.execute("SELECT id,points,status,created_at FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+            withdrawals = db.execute("SELECT id,points,status,created_at,payout_type,voucher_amount FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
             today = datetime.now(PH_TIMEZONE).date().isoformat()
             box_today = db.execute("SELECT id,reward,is_jackpot,created_at FROM box_openings WHERE user_id=? AND open_date=?", (uid,today)).fetchone()
             box_count = db.execute("SELECT COUNT(*) FROM box_openings WHERE user_id=?", (uid,)).fetchone()[0]
@@ -2420,7 +2422,7 @@ def miniapp_me():
             "referral_link": referral_link, "questions_done": done, "picture_done": picture_done,
             "emoji_done": emoji_done, "challenge_unlocked": challenge_unlocked(uid),
             "is_admin": is_admin(uid), "bot_username": get_bot_username(),
-            "withdrawals": [{"id":w[0],"points":w[1],"status":w[2],"date":w[3].strftime("%b %d, %Y") if w[3] else ""} for w in withdrawals],
+            "withdrawals": [{"id":w[0],"points":w[1],"status":w[2],"date":w[3].strftime("%b %d, %Y") if w[3] else "","payout_type":w[4] or "mp","voucher_amount":w[5] or 0} for w in withdrawals],
             "box_opened_today": bool(box_today), "box_today_reward": box_today[1] if box_today else None,
             "box_today_jackpot": bool(box_today[2]) if box_today else False,
             "box_openings_count": box_count,
