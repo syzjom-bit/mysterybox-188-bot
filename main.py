@@ -129,15 +129,17 @@ def game_start():
     try:
         uid,_=auth(); data=request.get_json(silent=True) or {}; kind=data.get("game")
         bank={
-          "picture":[("Which country has this flag? 🇵🇭",["Philippines","Thailand","Vietnam","Malaysia"],0),
-                     ("Which country has this flag? 🇯🇵",["China","Japan","South Korea","Singapore"],1),
-                     ("Which country has this flag? 🇧🇷",["Argentina","Portugal","Brazil","Mexico"],2)],
-          "emoji":[("🌧️ + 🌈",["Rainbow","Storm","Cloud","Sunset"],0),
-                   ("🐝 + 🍯",["Butterfly","Honey","Beehive","Sweet"],2),
-                   ("🌙 + ⭐",["Galaxy","Night sky","Dream","Space"],1)],
-          "word":[("Unscramble: NIPPHIELS",["PHILIPPINES","HOSPITAL","ELEPHANT","PINEAPPLE"],0),
-                  ("Unscramble: PPAEL",["GRAPE","APPLE","MELON","PEACH"],1)]}
-        if kind not in bank:return jsonify({"error":"Game not found."}),400
+          "flag":[("🇵🇭",["Philippines","Thailand","Vietnam","Malaysia"],0),
+                  ("🇯🇵",["China","Japan","South Korea","Singapore"],1),
+                  ("🇧🇷",["Argentina","Portugal","Brazil","Mexico"],2),
+                  ("🇨🇦",["United States","Canada","United Kingdom","Australia"],1),
+                  ("🇮🇹",["France","Italy","Spain","Mexico"],1),
+                  ("🇮🇳",["India","Ireland","Niger","Ivory Coast"],0),
+                  ("🇩🇰",["Sweden","Norway","Denmark","Finland"],2),
+                  ("🇯🇲",["Ghana","Jamaica","Cameroon","Kenya"],1),
+                  ("🇭🇷",["Serbia","Slovenia","Croatia","Slovakia"],2),
+                  ("🇵🇰",["Saudi Arabia","Pakistan","Turkey","Algeria"],1)]}
+        if kind not in bank:return jsonify({"error":"Only Guess the Flag is available."}),400
         q=random.choice(bank[kind])
         with db() as c:
             rid=c.execute("INSERT INTO dana_game_rounds(user_id,game,question,options,answer_index) VALUES(%s,%s,%s,%s,%s) RETURNING id",
