@@ -140,6 +140,28 @@ def api_me():
     except ValueError as e: return auth_error(e)
     except Exception: return jsonify({"error":"Unable to load your DanaPlus profile."}),500
 
+@app.get("/api/leaderboard/daily")
+def daily_leaderboard():
+    try:
+        uid,_=auth(); today=datetime.now(PH).date().isoformat()
+        with db() as c:
+            rows=c.execute("""WITH rewards AS (
+              SELECT user_id,reward AS amount FROM dana_daily_claims WHERE claim_date=%s
+              UNION ALL SELECT user_id,reward FROM dana_spin_claims WHERE claim_date=%s
+              UNION ALL SELECT user_id,reward_amount FROM dana_game_rounds WHERE completed=TRUE AND created_at::date=%s
+            ), totals AS (SELECT user_id,SUM(amount) AS amount FROM rewards GROUP BY user_id)
+            SELECT u.user_id,COALESCE(u.first_name,u.username,'Player'),t.amount
+            FROM totals t JOIN users u ON u.user_id=t.user_id
+            ORDER BY t.amount DESC,u.user_id ASC LIMIT 10""",(today,today,today)).fetchall()
+            mine=c.execute("""SELECT COALESCE(SUM(amount),0) FROM (
+              SELECT reward AS amount FROM dana_daily_claims WHERE user_id=%s AND claim_date=%s
+              UNION ALL SELECT reward FROM dana_spin_claims WHERE user_id=%s AND claim_date=%s
+              UNION ALL SELECT reward_amount FROM dana_game_rounds WHERE user_id=%s AND completed=TRUE AND created_at::date=%s
+            ) q""",(uid,today,uid,today,uid,today)).fetchone()[0]
+        return jsonify({"my_earnings":float(mine or 0),"entries":[{"name":x[1],"amount":float(x[2] or 0)} for x in rows]})
+    except ValueError as e:return auth_error(e)
+    except Exception:return jsonify({"error":"Unable to load daily earnings leaderboard."}),500
+
 @app.get("/api/progress")
 def progress():
     try:
