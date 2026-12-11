@@ -212,6 +212,23 @@ with connect() as db:
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_referral_rewards_inviter ON referral_rewards(inviter_id, created_at DESC)")
 
+    # Single premium Mystery Box game. Historical game tables and member MP balances
+    # are intentionally retained; this table only records new box openings.
+    db.execute("""CREATE TABLE IF NOT EXISTS box_openings (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        open_date TEXT NOT NULL,
+        reward BIGINT NOT NULL DEFAULT 0,
+        is_jackpot BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id, open_date)
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_box_openings_user ON box_openings(user_id, created_at DESC)")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_jackpot_chance','1') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_jackpot_enabled','1') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_daily_limit','1') ON CONFLICT(setting_key) DO NOTHING")
+
+
 # Short-lived settings cache avoids repeating identical Supabase reads on every tap.
 # Admin changes update the cache immediately; other workers refresh within 3 seconds.
 _SETTINGS_CACHE = {}
@@ -2358,6 +2375,10 @@ def miniapp_me():
             emoji_done = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=? AND game='emoji'", (uid,)).fetchone()[0]
             earnings = db.execute("SELECT COALESCE(SUM(points),0) FROM referral_rewards WHERE inviter_id=?", (uid,)).fetchone()[0]
             withdrawals = db.execute("SELECT id,points,status,created_at FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+            today = datetime.now(PH_TIMEZONE).date().isoformat()
+            box_today = db.execute("SELECT id,reward,is_jackpot,created_at FROM box_openings WHERE user_id=? AND open_date=?", (uid,today)).fetchone()
+            box_count = db.execute("SELECT COUNT(*) FROM box_openings WHERE user_id=?", (uid,)).fetchone()[0]
+            box_last = db.execute("SELECT reward,is_jackpot,created_at FROM box_openings WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
         pending = total - valid
         referral_link = f"https://t.me/{get_bot_username()}?start={uid}"
         return jsonify({
@@ -2368,7 +2389,12 @@ def miniapp_me():
             "referral_link": referral_link, "questions_done": done, "picture_done": picture_done,
             "emoji_done": emoji_done, "challenge_unlocked": challenge_unlocked(uid),
             "is_admin": is_admin(uid), "bot_username": get_bot_username(),
-            "withdrawals": [{"id":w[0],"points":w[1],"status":w[2],"date":w[3].strftime("%b %d, %Y") if w[3] else ""} for w in withdrawals]
+            "withdrawals": [{"id":w[0],"points":w[1],"status":w[2],"date":w[3].strftime("%b %d, %Y") if w[3] else ""} for w in withdrawals],
+            "box_opened_today": bool(box_today), "box_today_reward": box_today[1] if box_today else None,
+            "box_today_jackpot": bool(box_today[2]) if box_today else False,
+            "box_openings_count": box_count,
+            "box_last_opening": {"reward":box_last[0],"jackpot":bool(box_last[1]),"date":box_last[2].strftime("%b %d, %Y") if box_last[2] else ""} if box_last else None,
+            "box_daily_limit": get_int_setting("box_daily_limit",1,1,1)
         })
     except ValueError as e:
         return _miniapp_auth_error(e)
@@ -2534,6 +2560,64 @@ def miniapp_challenge_answer():
     except Exception:
         return jsonify({"error":"Your answer could not be recorded. Please try again."}),500
 
+
+@web_app.post("/api/box/open")
+def miniapp_box_open():
+    """One free daily box opening, awarded atomically against the shared MP wallet."""
+    try:
+        uid, _ = _miniapp_user()
+        today = datetime.now(PH_TIMEZONE).date().isoformat()
+        with connect() as db:
+            # Serialize simultaneous taps from the same member.
+            user_row = db.execute("SELECT points FROM users WHERE user_id=? FOR UPDATE", (uid,)).fetchone()
+            if not user_row:
+                return jsonify({"error":"Your account could not be loaded."}),404
+            prior = db.execute("SELECT reward,is_jackpot FROM box_openings WHERE user_id=? AND open_date=?", (uid,today)).fetchone()
+            if prior:
+                return jsonify({"error":"You have already opened today's Mystery Box. Come back tomorrow.","opened_today":True,"reward":prior[0],"jackpot":bool(prior[1])}),409
+
+            db.execute("INSERT INTO word_scramble_jackpot(id) VALUES(1) ON CONFLICT(id) DO NOTHING")
+            jackpot_row = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1 FOR UPDATE").fetchone()
+            jackpot_available = not (jackpot_row and jackpot_row[0])
+            jackpot_enabled = get_setting("box_jackpot_enabled","1") == "1"
+            chance = get_int_setting("box_jackpot_chance",1,0,100)
+            jackpot_won = bool(jackpot_available and jackpot_enabled and chance > 0 and random.randint(1,100) <= chance)
+
+            if jackpot_won:
+                reward = 3000
+                db.execute("UPDATE word_scramble_jackpot SET claimed_by=?,claimed_at=CURRENT_TIMESTAMP WHERE id=1 AND claimed_by IS NULL",(uid,))
+            elif jackpot_available:
+                reward = random.randint(10,50)
+            else:
+                reward = random.randint(10,100)
+
+            db.execute("INSERT INTO box_openings(user_id,open_date,reward,is_jackpot) VALUES(?,?,?,?)",(uid,today,reward,jackpot_won))
+            db.execute("UPDATE users SET points=points+? WHERE user_id=?",(reward,uid))
+            balance = db.execute("SELECT points FROM users WHERE user_id=?",(uid,)).fetchone()[0]
+            total = db.execute("SELECT COUNT(*) FROM box_openings WHERE user_id=?",(uid,)).fetchone()[0]
+
+        return jsonify({
+            "reward":reward,"jackpot":jackpot_won,"points":balance,
+            "cash_value":cash_value(balance),"openings_count":total,
+            "message":"You found the one-time 3,000 MP Mystery Jackpot!" if jackpot_won else "Your Mystery Box reward has been added to your wallet."
+        })
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Your Mystery Box could not be opened. Please try again."}),500
+
+@web_app.get("/api/box/history")
+def miniapp_box_history():
+    try:
+        uid, _ = _miniapp_user()
+        with connect() as db:
+            rows = db.execute("SELECT id,reward,is_jackpot,created_at FROM box_openings WHERE user_id=? ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
+        return jsonify({"history":[{"id":r[0],"reward":r[1],"jackpot":bool(r[2]),"date":r[3].strftime("%b %d, %Y %I:%M %p") if r[3] else ""} for r in rows]})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to load your box history."}),500
+
 @web_app.get("/api/daily")
 def miniapp_daily():
     try:
@@ -2624,10 +2708,10 @@ def miniapp_admin_overview():
         return jsonify({
             "users":users,"pending_withdrawals":pending,"approved_withdrawals":approved,
             "paid_withdrawals":paid,"points_outstanding":points,"verified_referrals":valid_refs,
-            "settings":{"min_withdrawal":get_min_withdrawal(),"challenge_referrals":get_int_setting("challenge_referrals",5,0,1000000),
-                "daily_bonus":get_int_setting("daily_bonus",DAILY_BONUS,0,100000000),
-                "game_reward":get_game_reward(),"referral_reward":get_referral_reward(),
-                "challenge_enabled":get_setting("challenge_enabled","1")=="1"},
+            "settings":{"min_withdrawal":get_min_withdrawal(),"referral_reward":get_referral_reward(),
+                "box_jackpot_chance":get_int_setting("box_jackpot_chance",1,0,100),
+                "box_jackpot_enabled":get_setting("box_jackpot_enabled","1")=="1",
+                "box_daily_limit":get_int_setting("box_daily_limit",1,1,1)},
             "jackpot":{"claimed":bool(jackpot and jackpot[0]),"winner_id":jackpot[0] if jackpot else None,
                 "claimed_at":jackpot[1].isoformat() if jackpot and jackpot[1] else None}
         })
@@ -2763,8 +2847,8 @@ def miniapp_admin_settings():
         _require_miniapp_admin()
         data=request.get_json(silent=True) or {}
         key=str(data.get("key","")); value=data.get("value")
-        limits={"min_withdrawal":(1,100000000),"challenge_referrals":(0,1000000),"daily_bonus":(0,100000000),"game_reward":(0,100000000),"referral_reward":(0,100000000)}
-        if key=="challenge_enabled":
+        limits={"min_withdrawal":(1,100000000),"referral_reward":(0,100000000),"box_jackpot_chance":(0,100),"box_daily_limit":(1,1)}
+        if key in ("box_jackpot_enabled",):
             if value not in (True,False,0,1,"0","1"): return jsonify({"error":"Invalid toggle value."}),400
             set_setting(key,"1" if str(value).lower() in ("true","1") else "0")
         elif key in limits:
