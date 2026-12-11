@@ -140,6 +140,8 @@ def setup():
         db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ")
         db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ")
         db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS admin_note TEXT")
+        db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS payout_type TEXT NOT NULL DEFAULT 'mp'")
+        db.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS voucher_amount BIGINT NOT NULL DEFAULT 0")
         db.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_user_status ON withdrawals(user_id, status)")
@@ -237,6 +239,11 @@ with connect() as db:
         opened_at TIMESTAMPTZ
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_mystery_boxes_owner_status ON mystery_boxes(owner_id,status,created_at DESC)")
+    db.execute("""CREATE TABLE IF NOT EXISTS claw_credits (id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, source_invitee_id BIGINT UNIQUE REFERENCES users(user_id) ON DELETE SET NULL, status TEXT NOT NULL DEFAULT 'available', created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, used_at TIMESTAMPTZ)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_claw_credits_owner_status ON claw_credits(owner_id,status,id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS claw_plays (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, credit_id BIGINT NOT NULL UNIQUE REFERENCES claw_credits(id), reward_mp BIGINT NOT NULL DEFAULT 0, voucher_won BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS claw_voucher_winner (id INTEGER PRIMARY KEY CHECK(id=1), user_id BIGINT REFERENCES users(user_id), play_id BIGINT REFERENCES claw_plays(id), claimed BOOLEAN NOT NULL DEFAULT FALSE, withdrawal_id BIGINT, won_at TIMESTAMPTZ)""")
+    db.execute("INSERT INTO claw_voucher_winner(id) VALUES(1) ON CONFLICT(id) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_min','100') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_max','500') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_jackpot_chance','1') ON CONFLICT(setting_key) DO NOTHING")
@@ -1243,6 +1250,11 @@ def award_referral_if_qualified(invited_user_id):
         db.execute(
             "INSERT INTO mystery_boxes(owner_id,source_invitee_id,box_type,status) "
             "VALUES(?,?,'referral','unopened') ON CONFLICT(source_invitee_id) DO NOTHING",
+            (inviter_id, invited_user_id)
+        )
+        db.execute(
+            "INSERT INTO claw_credits(owner_id,source_invitee_id,status) "
+            "VALUES(?,?,'available') ON CONFLICT(source_invitee_id) DO NOTHING",
             (inviter_id, invited_user_id)
         )
         balance_row = db.execute("SELECT points FROM users WHERE user_id=?", (inviter_id,)).fetchone()
@@ -2392,6 +2404,9 @@ def miniapp_me():
             box_count = db.execute("SELECT COUNT(*) FROM box_openings WHERE user_id=?", (uid,)).fetchone()[0]
             box_last = db.execute("SELECT reward,is_jackpot,created_at FROM box_openings WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
             unopened_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND status='unopened'", (uid,)).fetchone()[0]
+            claw_available = db.execute("SELECT COUNT(*) FROM claw_credits WHERE owner_id=? AND status='available'", (uid,)).fetchone()[0]
+            claw_used = db.execute("SELECT COUNT(*) FROM claw_credits WHERE owner_id=? AND status='used'", (uid,)).fetchone()[0]
+            voucher_state = db.execute("SELECT user_id,claimed FROM claw_voucher_winner WHERE id=1").fetchone()
             opened_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND status='opened'", (uid,)).fetchone()[0]
             referral_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND box_type='referral'", (uid,)).fetchone()[0]
         pending = total - valid
@@ -2411,7 +2426,11 @@ def miniapp_me():
             "box_last_opening": {"reward":box_last[0],"jackpot":bool(box_last[1]),"date":box_last[2].strftime("%b %d, %Y") if box_last[2] else ""} if box_last else None,
             "box_daily_limit": get_int_setting("box_daily_limit",1,1,1),
             "unopened_boxes": unopened_boxes, "opened_boxes": opened_boxes,
-            "referral_boxes": referral_boxes
+            "referral_boxes": referral_boxes,
+            "claw_available": claw_available, "claw_used": claw_used,
+            "claw_voucher_claimed": bool(voucher_state and voucher_state[1]),
+            "claw_voucher_won_by_me": bool(voucher_state and voucher_state[0] == uid),
+            "claw_voucher_claimed_by_me": bool(voucher_state and voucher_state[0] == uid and voucher_state[1])
         })
     except ValueError as e:
         return _miniapp_auth_error(e)
@@ -2691,6 +2710,91 @@ def miniapp_daily():
     except ValueError as e:
         return _miniapp_auth_error(e)
 
+
+@web_app.get("/api/claw")
+def miniapp_claw_status():
+    try:
+        uid, _ = _miniapp_user()
+        with connect() as db:
+            available = db.execute("SELECT COUNT(*) FROM claw_credits WHERE owner_id=? AND status='available'", (uid,)).fetchone()[0]
+            used = db.execute("SELECT COUNT(*) FROM claw_credits WHERE owner_id=? AND status='used'", (uid,)).fetchone()[0]
+            winner = db.execute("SELECT user_id,claimed FROM claw_voucher_winner WHERE id=1").fetchone()
+            my_withdrawal = db.execute("SELECT id,status FROM withdrawals WHERE user_id=? AND payout_type='voucher' ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+        return jsonify({"available":available,"used":used,"voucher_available":not bool(winner and winner[0]),"voucher_won_by_me":bool(winner and winner[0]==uid),"voucher_claimed":bool(winner and winner[0]==uid and winner[1]),"voucher_claimed_globally":bool(winner and winner[0]),"voucher_withdrawal":{"id":my_withdrawal[0],"status":my_withdrawal[1]} if my_withdrawal else None})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Robot Claw is unavailable right now."}),500
+
+@web_app.post("/api/claw/play")
+def miniapp_claw_play():
+    try:
+        uid, _ = _miniapp_user()
+        with connect() as db:
+            credit = db.execute("SELECT id FROM claw_credits WHERE owner_id=? AND status='available' ORDER BY id LIMIT 1 FOR UPDATE",(uid,)).fetchone()
+            if not credit:
+                return jsonify({"error":"You have no free claw credits. Invite a friend and wait for verification."}),409
+            winner = db.execute("SELECT user_id FROM claw_voucher_winner WHERE id=1 FOR UPDATE").fetchone()
+            voucher_won = bool(not (winner and winner[0]) and random.randint(1,1000)==1)
+            reward = 0 if voucher_won else random.randint(50,100)
+            cur = db.execute("UPDATE claw_credits SET status='used',used_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=? AND status='available'",(credit[0],uid))
+            if cur.rowcount != 1:
+                return jsonify({"error":"This claw credit was already used."}),409
+            play_id = db.execute("INSERT INTO claw_plays(user_id,credit_id,reward_mp,voucher_won) VALUES(?,?,?,?) RETURNING id",(uid,credit[0],reward,voucher_won)).fetchone()[0]
+            if voucher_won:
+                db.execute("UPDATE claw_voucher_winner SET user_id=?,play_id=?,claimed=FALSE,withdrawal_id=NULL,won_at=CURRENT_TIMESTAMP WHERE id=1 AND user_id IS NULL",(uid,play_id))
+            else:
+                db.execute("UPDATE users SET points=points+? WHERE user_id=?",(reward,uid))
+            balance = db.execute("SELECT points FROM users WHERE user_id=?",(uid,)).fetchone()[0]
+            remaining = db.execute("SELECT COUNT(*) FROM claw_credits WHERE owner_id=? AND status='available'",(uid,)).fetchone()[0]
+        try:
+            if voucher_won:
+                bot.send_message(uid,"🏆 <b>YOU WON THE ₱1,000 ROBOT CLAW VOUCHER!</b> Open the Mini App, tap CLAIM PRIZE, and submit your GCash details for admin approval.",parse_mode="HTML")
+            else:
+                bot.send_message(uid,f"🤖 <b>ROBOT CLAW REWARD!</b> You won <b>+{reward} MP</b>. Your balance is <b>{balance:,} MP</b>.",parse_mode="HTML")
+        except Exception:
+            pass
+        return jsonify({"play_id":play_id,"voucher_won":voucher_won,"reward":reward,"points":balance,"available":remaining})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"The claw play could not be completed. Please refresh and check your collection."}),500
+
+@web_app.post("/api/claw/voucher/claim")
+def miniapp_claw_voucher_claim():
+    try:
+        uid, _ = _miniapp_user()
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("name","")).strip()
+        number = re.sub(r"[\\s-]","",str(data.get("number","")).strip())
+        if len(name)<2 or len(name)>80 or any(ch.isdigit() for ch in name):
+            return jsonify({"error":"Enter a valid GCash account name."}),400
+        if not re.fullmatch(r"09\\d{9}|\\+639\\d{9}",number):
+            return jsonify({"error":"Enter a valid 11-digit GCash number."}),400
+        details = f"ROBOT CLAW ₱1,000 VOUCHER\\nGCash Name: {name}\\nGCash Number: {number}"
+        with connect() as db:
+            winner = db.execute("SELECT user_id,claimed FROM claw_voucher_winner WHERE id=1 FOR UPDATE").fetchone()
+            if not winner or winner[0] != uid:
+                return jsonify({"error":"This ₱1,000 voucher was not won by your account."}),403
+            if winner[1]:
+                row = db.execute("SELECT id,status FROM withdrawals WHERE id=(SELECT withdrawal_id FROM claw_voucher_winner WHERE id=1)").fetchone()
+                return jsonify({"error":"Your voucher claim was already submitted.","id":row[0] if row else None,"status":row[1] if row else "Pending"}),409
+            wid = db.execute("INSERT INTO withdrawals(user_id,points,status,payout_details,created_at,payout_type,voucher_amount) VALUES(?,0,'Pending',?,CURRENT_TIMESTAMP,'voucher',1000) RETURNING id",(uid,details)).fetchone()[0]
+            db.execute("UPDATE claw_voucher_winner SET claimed=TRUE,withdrawal_id=? WHERE id=1 AND user_id=? AND claimed=FALSE",(wid,uid))
+        try:
+            bot.send_message(ADMIN_ID,"🏆 <b>NEW ROBOT CLAW ₱1,000 VOUCHER CLAIM</b>\n"
+                f"Request ID: <b>#{wid}</b>\nUser ID: <code>{uid}</code>\n"
+                f"GCash Name: <b>{html.escape(name)}</b>\nGCash Number: <code>{number}</code>",
+                parse_mode="HTML",reply_markup=withdrawal_buttons(wid))
+            bot.send_message(uid,f"⏳ Your ₱1,000 voucher claim #{wid} is pending admin approval.")
+        except Exception:
+            pass
+        return jsonify({"id":wid,"status":"Pending","voucher_amount":1000})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Could not submit your voucher claim. Please try again."}),500
+
 @web_app.post("/api/daily/spin")
 def miniapp_daily_spin():
     try:
@@ -2861,15 +2965,22 @@ def miniapp_admin_verify_referral(invitee_id):
             )
             box=cur.fetchone()
             box_id=box[0] if box else None
+            claw_cur=db.execute(
+                "INSERT INTO claw_credits(owner_id,source_invitee_id,status) "
+                "VALUES(?,?,'available') ON CONFLICT(source_invitee_id) DO NOTHING RETURNING id",
+                (invitee[0],invitee_id)
+            )
+            claw_credit=claw_cur.fetchone()
+            claw_credit_id=claw_credit[0] if claw_credit else None
             owner=db.execute("SELECT points,first_name FROM users WHERE user_id=?",(invitee[0],)).fetchone()
         try:
             bot.send_message(invitee[0],
                 "🎁 <b>YOUR REFERRAL HAS BEEN VERIFIED!</b>\n"
-                "A Mystery Box has been added to your Box Collection. Open it in MysteryBox 188 to reveal 100–500 MP.",
+                "A Mystery Box and 1 free Robot Claw have been added to your rewards. Your claw can win 50–100 MP or the one-time ₱1,000 voucher.",
                 parse_mode="HTML",reply_markup=main_menu())
         except Exception:
             pass
-        return jsonify({"verified":True,"box_id":box_id,"owner_id":invitee[0]})
+        return jsonify({"verified":True,"box_id":box_id,"claw_credit_id":claw_credit_id,"owner_id":invitee[0]})
     except PermissionError as e:
         return jsonify({"error":str(e)}),403
     except ValueError as e:
@@ -2886,10 +2997,10 @@ def miniapp_admin_withdrawals():
         if status not in allowed: status="All"
         with connect() as db:
             if status=="All":
-                rows=db.execute("SELECT w.id,w.user_id,w.points,w.status,w.payout_details,w.created_at,u.username,u.first_name FROM withdrawals w LEFT JOIN users u ON u.user_id=w.user_id ORDER BY w.id DESC LIMIT 100").fetchall()
+                rows=db.execute("SELECT w.id,w.user_id,w.points,w.status,w.payout_details,w.created_at,u.username,u.first_name,w.payout_type,w.voucher_amount FROM withdrawals w LEFT JOIN users u ON u.user_id=w.user_id ORDER BY w.id DESC LIMIT 100").fetchall()
             else:
                 rows=db.execute("SELECT w.id,w.user_id,w.points,w.status,w.payout_details,w.created_at,u.username,u.first_name FROM withdrawals w LEFT JOIN users u ON u.user_id=w.user_id WHERE w.status=? ORDER BY w.id DESC LIMIT 100",(status,)).fetchall()
-        return jsonify({"withdrawals":[{"id":x[0],"user_id":x[1],"points":x[2],"status":x[3],"payout_details":x[4] or "","date":x[5].strftime("%b %d, %Y %I:%M %p") if x[5] else "","username":x[6] or "","name":x[7] or "Player"} for x in rows]})
+        return jsonify({"withdrawals":[{"id":x[0],"user_id":x[1],"points":x[2],"status":x[3],"payout_details":x[4] or "","date":x[5].strftime("%b %d, %Y %I:%M %p") if x[5] else "","username":x[6] or "","name":x[7] or "Player","payout_type":x[8] or "mp","voucher_amount":x[9] or 0} for x in rows]})
     except PermissionError as e:
         return jsonify({"error":str(e)}),403
     except ValueError as e:
@@ -2921,9 +3032,9 @@ def miniapp_admin_withdrawal_action():
             if cur.rowcount!=1: return jsonify({"error":"Withdrawal status was already updated."}),409
         try:
             if action=="paid":
-                bot.send_message(target,f"💸 Withdrawal #{wid} has been marked as PAID by the administrator. Please check your GCash account.")
+                bot.send_message(target,(f"💸 Your ₱1,000 Robot Claw voucher claim #{wid} has been marked as PAID. Please check your GCash account." if points==0 else f"💸 Withdrawal #{wid} has been marked as PAID by the administrator. Please check your GCash account."))
             elif action=="approve":
-                bot.send_message(target,f"✅ Withdrawal #{wid} has been approved. Please wait for payout confirmation. Approval does not mean the transfer has already been sent.")
+                bot.send_message(target,(f"✅ Your ₱1,000 Robot Claw voucher claim #{wid} has been approved. Please wait for payout confirmation." if points==0 else f"✅ Withdrawal #{wid} has been approved. Please wait for payout confirmation. Approval does not mean the transfer has already been sent."))
             else:
                 bot.send_message(target,f"❌ Withdrawal #{wid} was rejected. {points:,} MP has been returned to your wallet.")
         except Exception:
