@@ -2958,13 +2958,15 @@ def miniapp_admin_verify_referral(invitee_id):
             box_id=box[0] if box else None
             owner=db.execute("SELECT points,first_name FROM users WHERE user_id=?",(invitee[0],)).fetchone()
         try:
-            bot.send_message(invitee[0],
-                "🎁 <b>YOUR REFERRAL HAS BEEN VERIFIED!</b>\n"
-
-                parse_mode="HTML",reply_markup=main_menu())
+            bot.send_message(
+                invitee[0],
+                "🎁 <b>YOUR REFERRAL HAS BEEN VERIFIED!</b>\n\n"
+                "A Mystery Box has been added to your rewards. Open the Mini App to view it.",
+                parse_mode="HTML",
+                reply_markup=main_menu()
+            )
         except Exception:
-            pass
-admin verify response    except PermissionError as e:
+            pass    except PermissionError as e:
         return jsonify({"error":str(e)}),403
     except ValueError as e:
         return _miniapp_auth_error(e)
