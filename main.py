@@ -286,6 +286,34 @@ def is_admin(user_id):
     return user_id == ADMIN_ID
 
 
+WORD_SCRAMBLE_REQUIRED_REFERRALS = 5
+
+
+def word_scramble_access(user_id):
+    """Only admins and members with five verified referrals may play."""
+    if is_admin(user_id):
+        return True, WORD_SCRAMBLE_REQUIRED_REFERRALS
+    with connect() as db:
+        valid = db.execute(
+            "SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1",
+            (user_id,)
+        ).fetchone()[0]
+    return valid >= WORD_SCRAMBLE_REQUIRED_REFERRALS, valid
+
+
+def word_scramble_locked_text(valid_referrals):
+    remaining = max(0, WORD_SCRAMBLE_REQUIRED_REFERRALS - valid_referrals)
+    return (
+        "🔒 <b>WORD SCRAMBLE LOCKED</b>\\n"
+        "━━━━━━━━━━━━━━━━━━\\n"
+        "Invite 5 friends and have each one complete all 15 Starter Questions "
+        "to unlock Word Scramble.\\n\\n"
+        f"✅ Verified referrals: <b>{valid_referrals}/5</b>\\n"
+        f"👥 More needed: <b>{remaining}</b>\\n"
+        "Pending referrals do not count."
+    )
+
+
 def is_banned(user_id):
     with connect() as db:
         return db.execute("SELECT 1 FROM banned_users WHERE user_id=?", (user_id,)).fetchone() is not None
@@ -581,6 +609,10 @@ WORD_SCRAMBLE_BANK = [
 ]
 
 def start_word_scramble(user_id, chat_id):
+    allowed, valid_referrals = word_scramble_access(user_id)
+    if not allowed:
+        bot.send_message(chat_id, word_scramble_locked_text(valid_referrals), parse_mode="HTML")
+        return
     word, hint = random.choice(WORD_SCRAMBLE_BANK)
     letters = list(word)
     for _ in range(8):
@@ -617,6 +649,10 @@ def start_word_scramble(user_id, chat_id):
     )
 
 def answer_word_scramble(user_id, chat_id, round_id, choice):
+    allowed, valid_referrals = word_scramble_access(user_id)
+    if not allowed:
+        bot.send_message(chat_id, word_scramble_locked_text(valid_referrals), parse_mode="HTML")
+        return
     with connect() as db:
         row = db.execute(
             "SELECT answer,options,completed FROM word_scramble_rounds WHERE id=? AND user_id=? FOR UPDATE",
@@ -1451,6 +1487,13 @@ def callbacks(call):
     uid = call.from_user.id
     chat_id = call.message.chat.id
     data = call.data
+
+    # Enforce eligibility for every Word Scramble callback, including direct/stale buttons.
+    if data == "word:menu" or data == "word:next" or data.startswith("word:answer:"):
+        allowed, valid_referrals = word_scramble_access(uid)
+        if not allowed:
+            bot.send_message(chat_id, word_scramble_locked_text(valid_referrals), parse_mode="HTML")
+            return
 
     if data.startswith("admin:") or data.startswith("wd:") or data.startswith("broadcast:") or data.startswith("mail:"):
         if not is_admin(uid):
