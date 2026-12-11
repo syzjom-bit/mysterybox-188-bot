@@ -2045,8 +2045,8 @@ def callbacks(call):
                     "✅ <b>WITHDRAWAL REQUEST APPROVED</b>\n"
                     "━━━━━━━━━━━━━━━━━━\n"
                     f"🧾 Request ID: <b>#{wid}</b>\n"
-                    (f"🏆 Prize: <b>₱1,000 voucher</b>\n\n" if payout_type == "voucher" else f"⭐ Amount: <b>{points:,} MP</b>\n💵 Cash value: <b>₱{points/POINTS_PER_PESO:,.2f}</b>\n\n")
-                    "Your request has been approved by the administrator. "
+                    + (f"🏆 Prize: <b>₱1,000 voucher</b>\n\n" if payout_type == "voucher" else f"⭐ Amount: <b>{points:,} MP</b>\n💵 Cash value: <b>₱{points/POINTS_PER_PESO:,.2f}</b>\n\n")
+                    + "Your request has been approved by the administrator. "
                     "Please wait for the payout confirmation. Approval does not mean the GCash transfer has already been sent.",
                     parse_mode="HTML"
                 )
