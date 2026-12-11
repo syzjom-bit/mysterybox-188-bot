@@ -2271,4 +2271,302 @@ except Exception as exc:
     print(f"Could not configure Telegram Menu button: {exc}")
 
 print("MysteryBox 188 bot is running...")
+
+# ---------------- TELEGRAM MINI APP ----------------
+# The Mini App shares this bot's existing database and reward ledger.
+import hashlib
+import hmac
+from urllib.parse import parse_qsl
+from flask import Flask, jsonify, request, send_from_directory
+
+MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip().rstrip("/")
+MINIAPP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "miniapp")
+web_app = Flask(__name__)
+
+with connect() as db:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS miniapp_question_rounds (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            game TEXT NOT NULL,
+            question_id INTEGER NOT NULL,
+            completed BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_miniapp_round_user ON miniapp_question_rounds(user_id, id DESC)")
+
+def _miniapp_user():
+    raw = request.headers.get("X-Telegram-Init-Data", "")
+    if not raw:
+        raise ValueError("Launch this app from the Telegram bot.")
+    values = dict(parse_qsl(raw, keep_blank_values=True))
+    received_hash = values.pop("hash", None)
+    if not received_hash:
+        raise ValueError("Telegram authentication data is missing.")
+    check_string = "\n".join(f"{k}={v}" for k, v in sorted(values.items()))
+    secret = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+    expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, received_hash):
+        raise ValueError("Telegram authentication could not be verified.")
+    try:
+        auth_date = int(values.get("auth_date", "0"))
+        if auth_date <= 0 or time.time() - auth_date > 86400 or auth_date > time.time() + 60:
+            raise ValueError("Please close and reopen the Mini App to refresh your session.")
+        tg_user = json.loads(values["user"])
+        uid = int(tg_user["id"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        raise ValueError("Invalid Telegram user session.")
+    if uid <= 0:
+        raise ValueError("Invalid Telegram account.")
+    if is_banned(uid):
+        raise ValueError("This account cannot access MysteryBox 188.")
+    ensure_user(uid)
+    with connect() as db:
+        db.execute(
+            "UPDATE users SET username=?,first_name=?,last_name=? WHERE user_id=?",
+            (tg_user.get("username"), tg_user.get("first_name"), tg_user.get("last_name"), uid)
+        )
+    return uid, tg_user
+
+def _miniapp_auth_error(error, status=401):
+    return jsonify({"error": str(error)}), status
+
+@web_app.get("/miniapp")
+@web_app.get("/miniapp/")
+def miniapp_index():
+    return send_from_directory(MINIAPP_DIR, "index.html")
+
+@web_app.get("/api/me")
+def miniapp_me():
+    try:
+        uid, tg_user = _miniapp_user()
+        with connect() as db:
+            row = db.execute("SELECT points,username,first_name,daily_spin_date FROM users WHERE user_id=?", (uid,)).fetchone()
+            total = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (uid,)).fetchone()[0]
+            valid = db.execute("SELECT COUNT(*) FROM users WHERE referred_by=? AND referral_rewarded=1", (uid,)).fetchone()[0]
+            done = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=?", (uid,)).fetchone()[0]
+            picture_done = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=? AND game='picture'", (uid,)).fetchone()[0]
+            emoji_done = db.execute("SELECT COUNT(*) FROM completed_questions WHERE user_id=? AND game='emoji'", (uid,)).fetchone()[0]
+            earnings = db.execute("SELECT COALESCE(SUM(points),0) FROM referral_rewards WHERE inviter_id=?", (uid,)).fetchone()[0]
+            withdrawals = db.execute("SELECT id,points,status,created_at FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+        pending = total - valid
+        referral_link = f"https://t.me/{get_bot_username()}?start={uid}"
+        return jsonify({
+            "user_id": uid, "username": row[1] or "", "first_name": row[2] or tg_user.get("first_name") or "Player",
+            "points": row[0], "cash_value": cash_value(row[0]), "minimum_withdrawal": get_min_withdrawal(),
+            "total_referrals": total, "valid_referrals": valid, "pending_referrals": pending,
+            "referral_earnings": earnings, "referral_reward": get_referral_reward(),
+            "referral_link": referral_link, "questions_done": done, "picture_done": picture_done,
+            "emoji_done": emoji_done, "challenge_unlocked": challenge_unlocked(uid),
+            "is_admin": is_admin(uid), "bot_username": get_bot_username(),
+            "withdrawals": [{"id":w[0],"points":w[1],"status":w[2],"date":w[3].strftime("%b %d, %Y") if w[3] else ""} for w in withdrawals]
+        })
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to load your account right now. Please try again."}), 500
+
+@web_app.post("/api/game/start")
+def miniapp_game_start():
+    try:
+        uid, _ = _miniapp_user()
+        data = request.get_json(silent=True) or {}
+        game = data.get("game")
+        if game not in ("picture", "emoji", "word"):
+            return jsonify({"error":"Unknown game."}), 400
+        if game == "word":
+            allowed, valid = word_scramble_access(uid)
+            if not allowed:
+                return jsonify({"error":f"Word Scramble is locked. You need 5 verified referrals. Current progress: {valid}/5."}), 403
+            word, hint = random.choice(WORD_SCRAMBLE_BANK)
+            letters = list(word)
+            for _ in range(12):
+                random.shuffle(letters)
+                if "".join(letters) != word:
+                    break
+            options = random.sample([w for w,_ in WORD_SCRAMBLE_BANK if w != word], 3) + [word]
+            random.shuffle(options)
+            with connect() as db:
+                row = db.execute("INSERT INTO word_scramble_rounds(user_id,answer,options) VALUES(?,?,?) RETURNING id",(uid,word,json.dumps(options))).fetchone()
+                jackpot = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1").fetchone()
+            return jsonify({"round_id":row[0],"scrambled":"".join(letters),"hint":hint,"options":options,"jackpot_claimed":bool(jackpot and jackpot[0])})
+        done = completed_ids(uid, game)
+        remaining = [q for q in QUESTIONS[game] if q["id"] not in done]
+        if not remaining:
+            return jsonify({"error":"You have completed all questions in this game."}), 409
+        q = random.choice(remaining)
+        with connect() as db:
+            rid = db.execute("INSERT INTO miniapp_question_rounds(user_id,game,question_id) VALUES(?,?,?) RETURNING id",(uid,game,q["id"])).fetchone()[0]
+        return jsonify({"round_id":rid,"game":game,"question_id":q["id"],"question":q["question"],"photo":q.get("photo"),"options":q["options"],"reward":get_game_reward(),"progress":f"{len(done)+1}/{len(QUESTIONS[game])}"})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Could not start the game. Please try again."}), 500
+
+@web_app.post("/api/game/answer")
+def miniapp_game_answer():
+    try:
+        uid, _ = _miniapp_user()
+        data = request.get_json(silent=True) or {}
+        rid, choice = int(data.get("round_id",0)), int(data.get("choice",-1))
+        with connect() as db:
+            row = db.execute("SELECT game,question_id,completed FROM miniapp_question_rounds WHERE id=? AND user_id=? FOR UPDATE",(rid,uid)).fetchone()
+            if not row or row[2]:
+                return jsonify({"error":"This question has already been answered or has expired."}), 409
+            game, qid, _ = row
+            q = next((item for item in QUESTIONS.get(game,[]) if item["id"]==qid),None)
+            if not q or choice < 0 or choice >= len(q["options"]):
+                return jsonify({"error":"Invalid answer."}), 400
+            correct = choice == q["correct"]
+            reward = get_game_reward() if correct else 0
+            db.execute("UPDATE miniapp_question_rounds SET completed=TRUE WHERE id=?",(rid,))
+            db.execute("INSERT INTO completed_questions(user_id,game,question_id) VALUES(?,?,?) ON CONFLICT DO NOTHING",(uid,game,qid))
+            if correct:
+                db.execute("UPDATE users SET points=points+? WHERE user_id=?",(reward,uid))
+            balance = db.execute("SELECT points FROM users WHERE user_id=?",(uid,)).fetchone()[0]
+        if game in ("picture","emoji"):
+            award_referral_if_qualified(uid)
+        return jsonify({"correct":correct,"reward":reward,"points":balance,"message":"Great job! Your answer has been recorded." if correct else "Keep going. Every completed starter question helps your progress."})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Your answer could not be recorded. Please try again."}), 500
+
+@web_app.post("/api/word/answer")
+def miniapp_word_answer():
+    try:
+        uid, _ = _miniapp_user()
+        allowed, valid = word_scramble_access(uid)
+        if not allowed:
+            return jsonify({"error":f"Word Scramble is locked. Verified referrals: {valid}/5."}), 403
+        data = request.get_json(silent=True) or {}
+        rid, choice = int(data.get("round_id",0)), int(data.get("choice",-1))
+        with connect() as db:
+            row = db.execute("SELECT answer,options,completed FROM word_scramble_rounds WHERE id=? AND user_id=? FOR UPDATE",(rid,uid)).fetchone()
+            if not row or row[2]:
+                return jsonify({"error":"This word has already been answered."}), 409
+            answer, options, _ = row
+            if isinstance(options,str):
+                options=json.loads(options)
+            if choice < 0 or choice >= len(options):
+                return jsonify({"error":"Invalid answer."}),400
+            correct = options[choice] == answer
+            reward = 0
+            jackpot_won = False
+            if correct:
+                jackpot = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1 FOR UPDATE").fetchone()
+                if jackpot and jackpot[0] is None and random.randint(1,100)==1:
+                    reward, jackpot_won = 3000, True
+                    db.execute("UPDATE word_scramble_jackpot SET claimed_by=?,claimed_at=CURRENT_TIMESTAMP WHERE id=1 AND claimed_by IS NULL",(uid,))
+                else:
+                    reward = random.randint(10,50) if jackpot and jackpot[0] is None else random.randint(10,100)
+                db.execute("UPDATE word_scramble_rounds SET completed=TRUE,is_correct=TRUE,reward=? WHERE id=?",(reward,rid))
+                db.execute("UPDATE users SET points=points+? WHERE user_id=?",(reward,uid))
+            else:
+                db.execute("UPDATE word_scramble_rounds SET completed=TRUE,is_correct=FALSE,reward=0 WHERE id=?",(rid,))
+            balance = db.execute("SELECT points FROM users WHERE user_id=?",(uid,)).fetchone()[0]
+            claimed = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1").fetchone()[0] is not None
+        return jsonify({"correct":correct,"jackpot":jackpot_won,"reward":reward,"points":balance,"message":"You are the one and only 3,000 MP jackpot winner!" if jackpot_won else ("The 3,000 MP jackpot has been claimed. Future correct answers earn 10–100 MP." if claimed else "The one-time 3,000 MP jackpot is still available with a 1% chance per correct answer.")})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Your answer could not be recorded. Please try again."}), 500
+
+@web_app.get("/api/daily")
+def miniapp_daily():
+    try:
+        uid, _ = _miniapp_user()
+        today = datetime.now(PH_TIMEZONE).date().isoformat()
+        with connect() as db:
+            row = db.execute("SELECT daily_spin_date FROM users WHERE user_id=?",(uid,)).fetchone()
+        return jsonify({"claimed":bool(row and row[0]==today),"base":get_int_setting("daily_bonus",DAILY_BONUS,0,100000000)})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+
+@web_app.post("/api/daily/spin")
+def miniapp_daily_spin():
+    try:
+        uid, _ = _miniapp_user()
+        today = datetime.now(PH_TIMEZONE).date().isoformat()
+        base = get_int_setting("daily_bonus",DAILY_BONUS,0,100000000)
+        prizes = [(0,10),(base,45),(base*2,30),(base*5,12),(base*10,3)]
+        ticket = random.randint(1,100)
+        prize = next(amount for amount,chance in prizes if (ticket := ticket-chance)<=0)
+        with connect() as db:
+            cur = db.execute("UPDATE users SET points=points+?,daily_spin_date=? WHERE user_id=? AND daily_spin_date IS DISTINCT FROM ?",(prize,today,uid,today))
+            if cur.rowcount != 1:
+                return jsonify({"error":"You have already used your daily spin. Come back tomorrow."}),409
+            balance = db.execute("SELECT points FROM users WHERE user_id=?",(uid,)).fetchone()[0]
+        return jsonify({"reward":prize,"points":balance})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Daily Spin is unavailable right now."}),500
+
+@web_app.post("/api/withdraw")
+def miniapp_withdraw():
+    try:
+        uid, _ = _miniapp_user()
+        data = request.get_json(silent=True) or {}
+        amount = int(data.get("amount",0))
+        name = str(data.get("name","")).strip()
+        number = re.sub(r"[\s-]","",str(data.get("number","")).strip())
+        if amount < get_min_withdrawal():
+            return jsonify({"error":f"Minimum withdrawal is {get_min_withdrawal():,} MP."}),400
+        if len(name)<2 or len(name)>80 or any(ch.isdigit() for ch in name):
+            return jsonify({"error":"Enter a valid GCash account name."}),400
+        if not re.fullmatch(r"09\d{9}|\+639\d{9}",number):
+            return jsonify({"error":"Enter a valid 11-digit GCash number."}),400
+        details = f"GCash Name: {name}\nGCash Number: {number}"
+        with connect() as db:
+            cur = db.execute("UPDATE users SET points=points-? WHERE user_id=? AND points>=?",(amount,uid,amount))
+            if cur.rowcount != 1:
+                return jsonify({"error":"Your balance is not enough for this withdrawal."}),400
+            pending = db.execute("SELECT 1 FROM withdrawals WHERE user_id=? AND status='Pending'",(uid,)).fetchone()
+            if pending:
+                db.execute("UPDATE users SET points=points+? WHERE user_id=?",(amount,uid))
+                return jsonify({"error":"You already have a pending withdrawal."}),409
+            wid = db.execute("INSERT INTO withdrawals(user_id,points,status,payout_details,created_at) VALUES(?,?,'Pending',?,CURRENT_TIMESTAMP) RETURNING id",(uid,amount,details)).fetchone()[0]
+        try:
+            bot.send_message(ADMIN_ID,"🏦 <b>NEW MINI APP WITHDRAWAL</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"🧾 Request ID: <b>#{wid}</b>\n👤 User ID: <code>{uid}</code>\n"
+                f"⭐ Amount: <b>{amount:,} MP</b>\n💵 Cash value: <b>₱{cash_value(amount):,.2f}</b>\n"
+                f"👤 GCash Name: <b>{html.escape(name)}</b>\n📱 GCash Number: <code>{number}</code>",
+                parse_mode="HTML",reply_markup=withdrawal_buttons(wid))
+        except Exception:
+            pass
+        return jsonify({"id":wid,"status":"Pending"})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Could not submit your withdrawal. Please try again."}),500
+
+@web_app.get("/api/admin/overview")
+def miniapp_admin_overview():
+    try:
+        uid, _ = _miniapp_user()
+        if not is_admin(uid):
+            return jsonify({"error":"Admin access required."}),403
+        with connect() as db:
+            users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            pending = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Pending'").fetchone()[0]
+            paid = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Paid'").fetchone()[0]
+            points = db.execute("SELECT COALESCE(SUM(points),0) FROM users").fetchone()[0]
+            valid_refs = db.execute("SELECT COUNT(*) FROM users WHERE referral_rewarded=1").fetchone()[0]
+        return jsonify({"users":users,"pending_withdrawals":pending,"paid_withdrawals":paid,"points_outstanding":points,"verified_referrals":valid_refs})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+
+@web_app.get("/health")
+def miniapp_health():
+    return jsonify({"status":"ok","service":"mysterybox-188-miniapp"})
+
+def _run_miniapp_server():
+    port = int(os.getenv("PORT","8080"))
+    web_app.run(host="0.0.0.0",port=port,threaded=True,use_reloader=False)
+
+threading.Thread(target=_run_miniapp_server,daemon=True,name="miniapp-web").start()
+
+
 bot.infinity_polling()
