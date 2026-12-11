@@ -224,6 +224,21 @@ with connect() as db:
         UNIQUE(user_id, open_date)
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_box_openings_user ON box_openings(user_id, created_at DESC)")
+    # Additive inventory ledger for referral-earned Mystery Boxes. Existing users.points
+    # and all historic reward/withdrawal rows are deliberately left unchanged.
+    db.execute("""CREATE TABLE IF NOT EXISTS mystery_boxes (
+        id BIGSERIAL PRIMARY KEY,
+        owner_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        source_invitee_id BIGINT UNIQUE REFERENCES users(user_id) ON DELETE SET NULL,
+        box_type TEXT NOT NULL DEFAULT 'referral',
+        status TEXT NOT NULL DEFAULT 'unopened',
+        reward BIGINT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        opened_at TIMESTAMPTZ
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_mystery_boxes_owner_status ON mystery_boxes(owner_id,status,created_at DESC)")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_min','100') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_max','500') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_jackpot_chance','1') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_jackpot_enabled','1') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_daily_limit','1') ON CONFLICT(setting_key) DO NOTHING")
@@ -1204,8 +1219,7 @@ def referral_share_keyboard(user_id):
 
 
 def award_referral_if_qualified(invited_user_id):
-    """Credit inviter once after all 15 unique starter questions; record the exact reward."""
-    reward_amount = get_referral_reward()
+    """Issue one unopened Mystery Box after a referred member completes all 15 starter questions."""
     with connect() as db:
         completed = db.execute(
             "SELECT COUNT(*) FROM completed_questions WHERE user_id=?",
@@ -1213,9 +1227,6 @@ def award_referral_if_qualified(invited_user_id):
         ).fetchone()[0]
         if completed < sum(len(items) for items in QUESTIONS.values()):
             return False
-
-        # Only mark valid if the inviter still exists. RETURNING makes the
-        # one-time transition and reward ledger part of the same transaction.
         cur = db.execute(
             "UPDATE users AS invitee SET referral_rewarded=1 "
             "WHERE invitee.user_id=? AND invitee.referral_rewarded=0 "
@@ -1228,24 +1239,26 @@ def award_referral_if_qualified(invited_user_id):
         if not awarded:
             return False
         inviter_id = awarded[0]
+        # One unique box per qualified invitee; historical referral MP ledger stays untouched.
         db.execute(
-            "INSERT INTO referral_rewards(inviter_id,invitee_id,points) VALUES(?,?,?) "
-            "ON CONFLICT(invitee_id) DO NOTHING",
-            (inviter_id, invited_user_id, reward_amount)
+            "INSERT INTO mystery_boxes(owner_id,source_invitee_id,box_type,status) "
+            "VALUES(?,?,'referral','unopened') ON CONFLICT(source_invitee_id) DO NOTHING",
+            (inviter_id, invited_user_id)
         )
-        db.execute("UPDATE users SET points=points+? WHERE user_id=?", (reward_amount, inviter_id))
         balance_row = db.execute("SELECT points FROM users WHERE user_id=?", (inviter_id,)).fetchone()
         balance = balance_row[0] if balance_row else 0
-
+        box_count = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND status='unopened'", (inviter_id,)).fetchone()[0]
     try:
         bot.send_message(
             inviter_id,
-            "🎉 <b>REFERRAL REWARD RECEIVED!</b>\n━━━━━━━━━━━━━━━━━━\n"
-            "Your invited friend has completed all 15 Starter Questions.\n\n"
-            f"⭐ Your <b>+{reward_amount} MP</b> referral reward has been credited!\n"
-            f"💰 New wallet balance: <b>{balance:,} MP</b>\n\n"
-            "Thank you for inviting friends to MysteryBox 188!",
-            parse_mode="HTML"
+            "🎁 <b>YOU RECEIVED A MYSTERY BOX!</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "Your invited friend completed all 15 Starter Questions.\n\n"
+            "A new Referral Box has been added to your Box Collection. "
+            "Open it in the MysteryBox 188 Mini App to reveal a server-generated reward of 100–500 MP.\n\n"
+            f"📦 Unopened boxes: <b>{box_count}</b>\n"
+            f"⭐ Current wallet balance: <b>{balance:,} MP</b>",
+            parse_mode="HTML",
+            reply_markup=main_menu()
         )
     except Exception:
         pass
