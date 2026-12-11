@@ -1500,7 +1500,7 @@ def callbacks(call):
                 bot.send_animation(chat_id, animation, caption="🎡 <b>DAILY SPIN</b> — Your wheel has stopped!", parse_mode="HTML")
             except Exception as exc:
                 print(f"Daily spin animation error: {exc}")
-            show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\\n━━━━━━━━━━━━━━━━━━\\n🎁 You won: <b>+{:,} MP</b>\\n\\n⭐ New balance: <b>{:,} MP</b>\\n💵 Cash value: <b>₱{:,.2f}</b>\\n\\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
+            show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\n━━━━━━━━━━━━━━━━━━\n🎁 You won: <b>+{:,} MP</b>\n\n⭐ New balance: <b>{:,} MP</b>\n💵 Cash value: <b>₱{:,.2f}</b>\n\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
     elif data == "promotions":
         bot.send_message(chat_id, "📢 <b>PROMOTIONS</b>\n\nNo promotions available right now. Stay tuned for upcoming rewards!", parse_mode="HTML")
     elif data == "support":
