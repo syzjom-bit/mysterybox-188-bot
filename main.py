@@ -3037,6 +3037,25 @@ def miniapp_admin_withdrawal_action():
     except Exception:
         return jsonify({"error":"Unable to update withdrawal."}),500
 
+@web_app.post("/api/admin/reset-balances")
+def miniapp_admin_reset_balances():
+    """Set every registered member balance to zero without deleting accounts or history."""
+    try:
+        _require_miniapp_admin()
+        data = request.get_json(silent=True) or {}
+        if data.get("confirm") != "RESET_ALL_BALANCES":
+            return jsonify({"error":"Explicit reset confirmation is required."}),400
+        with connect() as db:
+            result = db.execute("UPDATE users SET points=0")
+            affected = result.rowcount
+        return jsonify({"success":True,"users_reset":affected,"balance":0})
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to reset member balances."}),500
+
 @web_app.post("/api/admin/user/action")
 def miniapp_admin_user_action():
     try:
