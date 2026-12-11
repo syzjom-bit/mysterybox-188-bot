@@ -131,7 +131,7 @@ def api_me():
         return jsonify({"user_id":uid,"weekly_referrals":weekly,"balance_pesos":float(r[1] or 0),"points":0,
           "username":r[2] or u.get("username"),"first_name":r[3] or u.get("first_name") or "Player","photo_url":u.get("photo_url",""),
           "last_name":r[4] or "","total_referrals":total,"valid_referrals":verified,
-          "referral_earnings":float(earned or 0),"referral_link":f"https://t.me/{bot.get_me().username}?start={uid}",
+          "referral_earnings":0.0,"referral_link":f"https://t.me/{bot.get_me().username}?start={uid}",
           "is_admin":admin(uid),"min_withdrawal":float(setting("min_withdrawal","100")),
           "member_since":r[6].strftime("%b %Y") if r[6] else "",
           "total_earned":float((r[1] or 0)+earned_total),
