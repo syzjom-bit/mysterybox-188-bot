@@ -1490,8 +1490,8 @@ def callbacks(call):
         if MINI_APP_URL:
             launch.add(InlineKeyboardButton("🚀 OPEN MYSTERYBOX 188", web_app=telebot.types.WebAppInfo(url=MINI_APP_URL)))
         bot.send_message(chat_id,
-            "🎮 <b>MYSTERYBOX 188 HAS MOVED INTO THE MINI APP</b>\\n"
-            "Games, Daily Spin, Wallet, Referrals, Profile and Support are now available in one place.\\n\\n"
+            "🎮 <b>MYSTERYBOX 188 HAS MOVED INTO THE MINI APP</b>\n"
+            "Games, Daily Spin, Wallet, Referrals, Profile and Support are now available in one place.\n\n"
             "Tap below to continue.",
             parse_mode="HTML", reply_markup=launch)
         return
