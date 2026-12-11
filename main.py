@@ -548,17 +548,11 @@ def make_daily_spin_animation(prize_index, base_reward):
     return output
 
 def main_menu():
-    kb = InlineKeyboardMarkup(row_width=2)
+    # All player-facing navigation now lives in the Mini App.
+    # Telegram remains the channel for welcome messages and announcements.
+    kb = InlineKeyboardMarkup(row_width=1)
     if MINI_APP_URL:
-        kb.add(InlineKeyboardButton("🚀 OPEN MYSTERYBOX MINI APP", web_app=telebot.types.WebAppInfo(url=MINI_APP_URL)))
-    kb.add(
-        InlineKeyboardButton("🎮 PLAY GAMES", callback_data="games"),
-        InlineKeyboardButton("🎡 DAILY SPIN", callback_data="daily"),
-        InlineKeyboardButton("👤 MY PROFILE", callback_data="profile"),
-        InlineKeyboardButton("👥 REFER & EARN", callback_data="refer"),
-        InlineKeyboardButton("🏦 WITHDRAW", callback_data="withdraw"),
-        InlineKeyboardButton("🎧 SUPPORT", callback_data="support")
-    )
+        kb.add(InlineKeyboardButton("🚀 OPEN MYSTERYBOX 188", web_app=telebot.types.WebAppInfo(url=MINI_APP_URL)))
     return kb
 
 def back_to_home_menu():
@@ -1076,14 +1070,12 @@ def referral_counts(user_id):
 
 
 def welcome_text(user_id):
-    points = get_user(user_id)
+    get_user(user_id)  # Ensure the existing account is ready before opening the Mini App.
     return (
         "🎁 <b>WELCOME TO MYSTERYBOX 188!</b>\n"
-        "Play games, earn Mystery Points, and enjoy rewards.\n\n"
-        f"⭐ <b>YOUR BALANCE:</b> {points:,} MP\n"
-        f"💵 <b>CASH VALUE:</b> ₱{cash_value(points):,.2f}\n\n"
-        "🎯 <b>PLAY • EARN • REDEEM</b>\n"
-        "Choose an option below to continue."
+        "Your games, Mystery Points, referrals, Daily Spin and withdrawals are now in one place.\n\n"
+        "🚀 Tap <b>OPEN MYSTERYBOX 188</b> below to enter your personal Mini App.\n\n"
+        "📣 Important announcements and promotional messages will still appear here in Telegram."
     )
 
 def wallet_text(user_id):
@@ -2597,21 +2589,184 @@ def miniapp_withdraw():
     except Exception:
         return jsonify({"error":"Could not submit your withdrawal. Please try again."}),500
 
+def _require_miniapp_admin():
+    uid, _ = _miniapp_user()
+    if not is_admin(uid):
+        raise PermissionError("Admin access required.")
+    return uid
+
 @web_app.get("/api/admin/overview")
 def miniapp_admin_overview():
     try:
-        uid, _ = _miniapp_user()
-        if not is_admin(uid):
-            return jsonify({"error":"Admin access required."}),403
+        _require_miniapp_admin()
         with connect() as db:
             users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             pending = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Pending'").fetchone()[0]
+            approved = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Approved'").fetchone()[0]
             paid = db.execute("SELECT COUNT(*) FROM withdrawals WHERE status='Paid'").fetchone()[0]
             points = db.execute("SELECT COALESCE(SUM(points),0) FROM users").fetchone()[0]
             valid_refs = db.execute("SELECT COUNT(*) FROM users WHERE referral_rewarded=1").fetchone()[0]
-        return jsonify({"users":users,"pending_withdrawals":pending,"paid_withdrawals":paid,"points_outstanding":points,"verified_referrals":valid_refs})
+            jackpot = db.execute("SELECT claimed_by,claimed_at FROM word_scramble_jackpot WHERE id=1").fetchone()
+        return jsonify({
+            "users":users,"pending_withdrawals":pending,"approved_withdrawals":approved,
+            "paid_withdrawals":paid,"points_outstanding":points,"verified_referrals":valid_refs,
+            "settings":{"min_withdrawal":get_min_withdrawal(),"challenge_referrals":get_int_setting("challenge_referrals",5,0,1000000),
+                "daily_bonus":get_int_setting("daily_bonus",DAILY_BONUS,0,100000000),
+                "game_reward":get_game_reward(),"referral_reward":get_referral_reward(),
+                "challenge_enabled":get_setting("challenge_enabled","1")=="1"},
+            "jackpot":{"claimed":bool(jackpot and jackpot[0]),"winner_id":jackpot[0] if jackpot else None,
+                "claimed_at":jackpot[1].isoformat() if jackpot and jackpot[1] else None}
+        })
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
     except ValueError as e:
         return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to load admin overview."}),500
+
+@web_app.get("/api/admin/users")
+def miniapp_admin_users():
+    try:
+        _require_miniapp_admin()
+        q=str(request.args.get("q","")).strip()[:80]
+        page=max(0,min(100000,int(request.args.get("page",0))))
+        limit=20
+        with connect() as db:
+            if q:
+                if q.isdigit():
+                    where="WHERE u.user_id=?"
+                    params=(int(q),limit,page*limit)
+                else:
+                    where="WHERE LOWER(COALESCE(u.username,'')) LIKE LOWER(?) OR LOWER(COALESCE(u.first_name,'')) LIKE LOWER(?)"
+                    params=(f"%{q}%",f"%{q}%",limit,page*limit)
+                total=db.execute("SELECT COUNT(*) FROM users u "+where,params[:-2]).fetchone()[0]
+                rows=db.execute("SELECT u.user_id,u.username,u.first_name,u.points,u.created_at,EXISTS(SELECT 1 FROM banned_users b WHERE b.user_id=u.user_id) FROM users u "+where+" ORDER BY u.created_at DESC LIMIT ? OFFSET ?",params).fetchall()
+            else:
+                total=db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                rows=db.execute("SELECT u.user_id,u.username,u.first_name,u.points,u.created_at,EXISTS(SELECT 1 FROM banned_users b WHERE b.user_id=u.user_id) FROM users u ORDER BY u.created_at DESC LIMIT ? OFFSET ?",(limit,page*limit)).fetchall()
+        return jsonify({"total":total,"page":page,"users":[{"id":x[0],"username":x[1] or "","name":x[2] or "Player","points":x[3],"joined":x[4].strftime("%b %d, %Y") if x[4] else "","banned":bool(x[5])} for x in rows]})
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to load users."}),500
+
+@web_app.get("/api/admin/withdrawals")
+def miniapp_admin_withdrawals():
+    try:
+        _require_miniapp_admin()
+        status=str(request.args.get("status","All"))
+        allowed=("All","Pending","Approved","Rejected","Paid")
+        if status not in allowed: status="All"
+        with connect() as db:
+            if status=="All":
+                rows=db.execute("SELECT w.id,w.user_id,w.points,w.status,w.payout_details,w.created_at,u.username,u.first_name FROM withdrawals w LEFT JOIN users u ON u.user_id=w.user_id ORDER BY w.id DESC LIMIT 100").fetchall()
+            else:
+                rows=db.execute("SELECT w.id,w.user_id,w.points,w.status,w.payout_details,w.created_at,u.username,u.first_name FROM withdrawals w LEFT JOIN users u ON u.user_id=w.user_id WHERE w.status=? ORDER BY w.id DESC LIMIT 100",(status,)).fetchall()
+        return jsonify({"withdrawals":[{"id":x[0],"user_id":x[1],"points":x[2],"status":x[3],"payout_details":x[4] or "","date":x[5].strftime("%b %d, %Y %I:%M %p") if x[5] else "","username":x[6] or "","name":x[7] or "Player"} for x in rows]})
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to load withdrawals."}),500
+
+@web_app.post("/api/admin/withdrawal/action")
+def miniapp_admin_withdrawal_action():
+    try:
+        admin_id=_require_miniapp_admin()
+        data=request.get_json(silent=True) or {}
+        wid=int(data.get("id",0)); action=str(data.get("action",""))
+        if wid<=0 or action not in ("approve","reject","paid"):
+            return jsonify({"error":"Invalid withdrawal action."}),400
+        with connect() as db:
+            row=db.execute("SELECT user_id,points,status FROM withdrawals WHERE id=? FOR UPDATE",(wid,)).fetchone()
+            if not row: return jsonify({"error":"Withdrawal not found."}),404
+            target,points,status=row
+            if action=="approve" and status=="Pending":
+                cur=db.execute("UPDATE withdrawals SET status='Approved',processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'",(wid,))
+            elif action=="reject" and status=="Pending":
+                cur=db.execute("UPDATE withdrawals SET status='Rejected',processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'",(wid,))
+                if cur.rowcount==1: db.execute("UPDATE users SET points=points+? WHERE user_id=?",(points,target))
+            elif action=="paid" and status=="Approved":
+                cur=db.execute("UPDATE withdrawals SET status='Paid',paid_at=CURRENT_TIMESTAMP WHERE id=? AND status='Approved'",(wid,))
+            else:
+                return jsonify({"error":"This withdrawal has already changed status or cannot use that action."}),409
+            if cur.rowcount!=1: return jsonify({"error":"Withdrawal status was already updated."}),409
+        try:
+            if action=="paid":
+                bot.send_message(target,f"💸 Withdrawal #{wid} has been marked as PAID by the administrator. Please check your GCash account.")
+            elif action=="approve":
+                bot.send_message(target,f"✅ Withdrawal #{wid} has been approved. Please wait for payout confirmation. Approval does not mean the transfer has already been sent.")
+            else:
+                bot.send_message(target,f"❌ Withdrawal #{wid} was rejected. {points:,} MP has been returned to your wallet.")
+        except Exception:
+            pass
+        return jsonify({"id":wid,"status":{"approve":"Approved","reject":"Rejected","paid":"Paid"}[action]})
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to update withdrawal."}),500
+
+@web_app.post("/api/admin/user/action")
+def miniapp_admin_user_action():
+    try:
+        _require_miniapp_admin()
+        data=request.get_json(silent=True) or {}
+        target=int(data.get("user_id",0)); action=str(data.get("action",""))
+        if target<=0 or target==ADMIN_ID:
+            return jsonify({"error":"Invalid target account."}),400
+        with connect() as db:
+            exists=db.execute("SELECT 1 FROM users WHERE user_id=?",(target,)).fetchone()
+            if not exists: return jsonify({"error":"User not found."}),404
+            if action=="ban":
+                db.execute("INSERT INTO banned_users(user_id,reason) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET reason=EXCLUDED.reason",(target,str(data.get("reason","Banned by admin"))[:250]))
+            elif action=="unban":
+                db.execute("DELETE FROM banned_users WHERE user_id=?",(target,))
+            elif action in ("add_points","deduct_points","set_points"):
+                amount=int(data.get("amount",-1))
+                if amount<0 or amount>1000000000: return jsonify({"error":"Amount must be between 0 and 1,000,000,000 MP."}),400
+                if action=="add_points": db.execute("UPDATE users SET points=points+? WHERE user_id=?",(amount,target))
+                elif action=="deduct_points": db.execute("UPDATE users SET points=GREATEST(0,points-?) WHERE user_id=?",(amount,target))
+                else: db.execute("UPDATE users SET points=? WHERE user_id=?",(amount,target))
+            else: return jsonify({"error":"Unknown user action."}),400
+            balance=db.execute("SELECT points FROM users WHERE user_id=?",(target,)).fetchone()[0]
+            banned=db.execute("SELECT 1 FROM banned_users WHERE user_id=?",(target,)).fetchone() is not None
+        return jsonify({"user_id":target,"points":balance,"banned":banned})
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to update user."}),500
+
+@web_app.post("/api/admin/settings")
+def miniapp_admin_settings():
+    try:
+        _require_miniapp_admin()
+        data=request.get_json(silent=True) or {}
+        key=str(data.get("key","")); value=data.get("value")
+        limits={"min_withdrawal":(1,100000000),"challenge_referrals":(0,1000000),"daily_bonus":(0,100000000),"game_reward":(0,100000000),"referral_reward":(0,100000000)}
+        if key=="challenge_enabled":
+            if value not in (True,False,0,1,"0","1"): return jsonify({"error":"Invalid toggle value."}),400
+            set_setting(key,"1" if str(value).lower() in ("true","1") else "0")
+        elif key in limits:
+            try: n=int(value)
+            except (TypeError,ValueError): return jsonify({"error":"Enter a valid whole number."}),400
+            low,high=limits[key]
+            if not low<=n<=high: return jsonify({"error":f"Value must be between {low:,} and {high:,}."}),400
+            set_setting(key,n)
+        else: return jsonify({"error":"Unknown setting."}),400
+        return jsonify({"key":key,"value":get_setting(key,"")})
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to save setting."}),500
 
 @web_app.get("/health")
 def miniapp_health():
