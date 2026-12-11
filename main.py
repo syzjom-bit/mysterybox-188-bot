@@ -455,7 +455,7 @@ def start(message):
     markup=InlineKeyboardMarkup()
     if MINI_APP_URL:markup.add(InlineKeyboardButton("🎮 Open DanaPlus",web_app=WebAppInfo(url=MINI_APP_URL)))
     bot.send_message(message.chat.id,
-      f"✨ <b>Welcome to DanaPlus, {telebot.util.escape(u.first_name or 'Player')}!</b>\n\nPlay games, complete daily check-ins, invite friends and manage your wallet in one place.",
+      f"✨ <b>Welcome to DanaPlus, {telebot.util.escape(u.first_name or 'Player')}!</b>\n\nComplete simple tasks, invite friends, and withdraw your earnings to GCash, Maya or your bank.",
       parse_mode="HTML",reply_markup=markup)
 
 @bot.message_handler(commands=["admin"])
