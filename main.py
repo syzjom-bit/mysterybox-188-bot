@@ -2736,7 +2736,8 @@ def miniapp_claw_play():
                 return jsonify({"error":"You have no free claw credits. Invite a friend and wait for verification."}),409
             winner = db.execute("SELECT user_id FROM claw_voucher_winner WHERE id=1 FOR UPDATE").fetchone()
             voucher_won = bool(not (winner and winner[0]) and random.randint(1,1000)==1)
-            reward = 0 if voucher_won else random.randint(50,100)
+            caught = voucher_won or random.random() < 0.78
+            reward = random.randint(50,100) if caught and not voucher_won else 0
             cur = db.execute("UPDATE claw_credits SET status='used',used_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=? AND status='available'",(credit[0],uid))
             if cur.rowcount != 1:
                 return jsonify({"error":"This claw credit was already used."}),409
@@ -2754,7 +2755,7 @@ def miniapp_claw_play():
                 bot.send_message(uid,f"🤖 <b>ROBOT CLAW REWARD!</b> You won <b>+{reward} MP</b>. Your balance is <b>{balance:,} MP</b>.",parse_mode="HTML")
         except Exception:
             pass
-        return jsonify({"play_id":play_id,"voucher_won":voucher_won,"reward":reward,"points":balance,"available":remaining})
+        return jsonify({"play_id":play_id,"voucher_won":voucher_won,"caught":caught,"reward":reward,"points":balance,"available":remaining})
     except ValueError as e:
         return _miniapp_auth_error(e)
     except Exception:
@@ -2766,12 +2767,12 @@ def miniapp_claw_voucher_claim():
         uid, _ = _miniapp_user()
         data = request.get_json(silent=True) or {}
         name = str(data.get("name","")).strip()
-        number = re.sub(r"[\\s-]","",str(data.get("number","")).strip())
+        number = re.sub(r"[\s-]","",str(data.get("number","")).strip())
         if len(name)<2 or len(name)>80 or any(ch.isdigit() for ch in name):
             return jsonify({"error":"Enter a valid GCash account name."}),400
-        if not re.fullmatch(r"09\\d{9}|\\+639\\d{9}",number):
+        if not re.fullmatch(r"09\d{9}|\+639\d{9}",number):
             return jsonify({"error":"Enter a valid 11-digit GCash number."}),400
-        details = f"ROBOT CLAW ₱1,000 VOUCHER\\nGCash Name: {name}\\nGCash Number: {number}"
+        details = f"ROBOT CLAW ₱1,000 VOUCHER\nGCash Name: {name}\nGCash Number: {number}"
         with connect() as db:
             winner = db.execute("SELECT user_id,claimed FROM claw_voucher_winner WHERE id=1 FOR UPDATE").fetchone()
             if not winner or winner[0] != uid:
@@ -3017,14 +3018,18 @@ def miniapp_admin_withdrawal_action():
         if wid<=0 or action not in ("approve","reject","paid"):
             return jsonify({"error":"Invalid withdrawal action."}),400
         with connect() as db:
-            row=db.execute("SELECT user_id,points,status FROM withdrawals WHERE id=? FOR UPDATE",(wid,)).fetchone()
+            row=db.execute("SELECT user_id,points,status,payout_type FROM withdrawals WHERE id=? FOR UPDATE",(wid,)).fetchone()
             if not row: return jsonify({"error":"Withdrawal not found."}),404
-            target,points,status=row
+            target,points,status,payout_type=row
             if action=="approve" and status=="Pending":
                 cur=db.execute("UPDATE withdrawals SET status='Approved',processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'",(wid,))
             elif action=="reject" and status=="Pending":
                 cur=db.execute("UPDATE withdrawals SET status='Rejected',processed_at=CURRENT_TIMESTAMP WHERE id=? AND status='Pending'",(wid,))
-                if cur.rowcount==1: db.execute("UPDATE users SET points=points+? WHERE user_id=?",(points,target))
+                if cur.rowcount==1:
+                    if payout_type == "voucher":
+                        db.execute("UPDATE claw_voucher_winner SET claimed=FALSE,withdrawal_id=NULL WHERE id=1 AND user_id=?",(target,))
+                    else:
+                        db.execute("UPDATE users SET points=points+? WHERE user_id=?",(points,target))
             elif action=="paid" and status=="Approved":
                 cur=db.execute("UPDATE withdrawals SET status='Paid',paid_at=CURRENT_TIMESTAMP WHERE id=? AND status='Approved'",(wid,))
             else:
@@ -3036,7 +3041,7 @@ def miniapp_admin_withdrawal_action():
             elif action=="approve":
                 bot.send_message(target,(f"✅ Your ₱1,000 Robot Claw voucher claim #{wid} has been approved. Please wait for payout confirmation." if points==0 else f"✅ Withdrawal #{wid} has been approved. Please wait for payout confirmation. Approval does not mean the transfer has already been sent."))
             else:
-                bot.send_message(target,f"❌ Withdrawal #{wid} was rejected. {points:,} MP has been returned to your wallet.")
+                bot.send_message(target,(f"❌ Your ₱1,000 voucher claim #{wid} was rejected. You may submit your GCash details again." if payout_type == "voucher" else f"❌ Withdrawal #{wid} was rejected. {points:,} MP has been returned to your wallet."))
         except Exception:
             pass
         return jsonify({"id":wid,"status":{"approve":"Approved","reject":"Rejected","paid":"Paid"}[action]})
