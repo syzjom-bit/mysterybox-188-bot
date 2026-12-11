@@ -2392,6 +2392,9 @@ def miniapp_me():
             box_today = db.execute("SELECT id,reward,is_jackpot,created_at FROM box_openings WHERE user_id=? AND open_date=?", (uid,today)).fetchone()
             box_count = db.execute("SELECT COUNT(*) FROM box_openings WHERE user_id=?", (uid,)).fetchone()[0]
             box_last = db.execute("SELECT reward,is_jackpot,created_at FROM box_openings WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+            unopened_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND status='unopened'", (uid,)).fetchone()[0]
+            opened_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND status='opened'", (uid,)).fetchone()[0]
+            referral_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND box_type='referral'", (uid,)).fetchone()[0]
         pending = total - valid
         referral_link = f"https://t.me/{get_bot_username()}?start={uid}"
         return jsonify({
@@ -2407,12 +2410,82 @@ def miniapp_me():
             "box_today_jackpot": bool(box_today[2]) if box_today else False,
             "box_openings_count": box_count,
             "box_last_opening": {"reward":box_last[0],"jackpot":bool(box_last[1]),"date":box_last[2].strftime("%b %d, %Y") if box_last[2] else ""} if box_last else None,
-            "box_daily_limit": get_int_setting("box_daily_limit",1,1,1)
+            "box_daily_limit": get_int_setting("box_daily_limit",1,1,1),
+            "unopened_boxes": unopened_boxes, "opened_boxes": opened_boxes,
+            "referral_boxes": referral_boxes
         })
     except ValueError as e:
         return _miniapp_auth_error(e)
     except Exception:
         return jsonify({"error":"Unable to load your account right now. Please try again."}), 500
+
+@web_app.get("/api/boxes")
+def miniapp_boxes():
+    try:
+        uid, _ = _miniapp_user()
+        with connect() as db:
+            rows = db.execute(
+                "SELECT id,box_type,status,reward,created_at,opened_at FROM mystery_boxes "
+                "WHERE owner_id=? ORDER BY CASE WHEN status='unopened' THEN 0 ELSE 1 END,id DESC LIMIT 100",
+                (uid,)
+            ).fetchall()
+            counts = db.execute(
+                "SELECT COUNT(*) FILTER (WHERE status='unopened'),COUNT(*) FILTER (WHERE status='opened') "
+                "FROM mystery_boxes WHERE owner_id=?", (uid,)
+            ).fetchone()
+        return jsonify({
+            "unopened": counts[0] or 0, "opened": counts[1] or 0,
+            "reward_min": get_int_setting("referral_box_min",100,100,500000),
+            "reward_max": get_int_setting("referral_box_max",500,100,500000),
+            "boxes": [{"id":r[0],"type":r[1],"status":r[2],"reward":r[3],
+                "created":r[4].strftime("%b %d, %Y") if r[4] else "",
+                "opened_at":r[5].strftime("%b %d, %Y %I:%M %p") if r[5] else ""} for r in rows]
+        })
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to load your Box Collection."}),500
+
+@web_app.post("/api/boxes/<int:box_id>/open")
+def miniapp_open_referral_box(box_id):
+    try:
+        uid, _ = _miniapp_user()
+        minimum = get_int_setting("referral_box_min",100,100,500000)
+        maximum = get_int_setting("referral_box_max",500,100,500000)
+        if maximum < minimum:
+            maximum = minimum
+        with connect() as db:
+            box = db.execute(
+                "SELECT id,box_type,status FROM mystery_boxes WHERE id=? AND owner_id=? FOR UPDATE",
+                (box_id,uid)
+            ).fetchone()
+            if not box:
+                return jsonify({"error":"Mystery Box not found."}),404
+            if box[2] != "unopened":
+                return jsonify({"error":"This Mystery Box has already been opened."}),409
+            reward = random.randint(minimum,maximum)
+            cur = db.execute(
+                "UPDATE mystery_boxes SET status='opened',reward=?,opened_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND owner_id=? AND status='unopened'",
+                (reward,box_id,uid)
+            )
+            if cur.rowcount != 1:
+                return jsonify({"error":"This Mystery Box has already been claimed."}),409
+            db.execute("UPDATE users SET points=points+? WHERE user_id=?",(reward,uid))
+            balance = db.execute("SELECT points FROM users WHERE user_id=?",(uid,)).fetchone()[0]
+        try:
+            bot.send_message(uid,
+                "🎁 <b>MYSTERY BOX OPENED!</b>\n"
+                f"You received <b>+{reward:,} MP</b>.\n"
+                f"Your updated balance is <b>{balance:,} MP</b>.",
+                parse_mode="HTML",reply_markup=main_menu())
+        except Exception:
+            pass
+        return jsonify({"box_id":box_id,"reward":reward,"points":balance,"cash_value":cash_value(balance)})
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Your Mystery Box could not be opened. Please try again."}),500
 
 @web_app.post("/api/game/start")
 def miniapp_game_start():
@@ -2718,13 +2791,18 @@ def miniapp_admin_overview():
             points = db.execute("SELECT COALESCE(SUM(points),0) FROM users").fetchone()[0]
             valid_refs = db.execute("SELECT COUNT(*) FROM users WHERE referral_rewarded=1").fetchone()[0]
             jackpot = db.execute("SELECT claimed_by,claimed_at FROM word_scramble_jackpot WHERE id=1").fetchone()
+            unopened_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE status='unopened'").fetchone()[0]
+            opened_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE status='opened'").fetchone()[0]
+            referral_box_rewards = db.execute("SELECT COALESCE(SUM(reward),0) FROM mystery_boxes WHERE status='opened'").fetchone()[0]
         return jsonify({
             "users":users,"pending_withdrawals":pending,"approved_withdrawals":approved,
             "paid_withdrawals":paid,"points_outstanding":points,"verified_referrals":valid_refs,
-            "settings":{"min_withdrawal":get_min_withdrawal(),"referral_reward":get_referral_reward(),
+            "unopened_boxes":unopened_boxes,"opened_boxes":opened_boxes,"box_rewards_paid":referral_box_rewards,
+            "settings":{"min_withdrawal":get_min_withdrawal(),
+                "referral_box_min":get_int_setting("referral_box_min",100,100,500000),
+                "referral_box_max":get_int_setting("referral_box_max",500,100,500000),
                 "box_jackpot_chance":get_int_setting("box_jackpot_chance",1,0,100),
-                "box_jackpot_enabled":get_setting("box_jackpot_enabled","1")=="1",
-                "box_daily_limit":get_int_setting("box_daily_limit",1,1,1)},
+                "box_jackpot_enabled":get_setting("box_jackpot_enabled","1")=="1"},
             "jackpot":{"claimed":bool(jackpot and jackpot[0]),"winner_id":jackpot[0] if jackpot else None,
                 "claimed_at":jackpot[1].isoformat() if jackpot and jackpot[1] else None}
         })
@@ -2762,6 +2840,26 @@ def miniapp_admin_users():
         return _miniapp_auth_error(e)
     except Exception:
         return jsonify({"error":"Unable to load users."}),500
+
+@web_app.get("/api/admin/referrals")
+def miniapp_admin_referrals():
+    try:
+        _require_miniapp_admin()
+        with connect() as db:
+            rows=db.execute(
+                "SELECT u.user_id,u.username,u.first_name,u.referred_by,u.referral_rewarded,u.created_at,"
+                "b.id,b.status,b.reward FROM users u LEFT JOIN mystery_boxes b ON b.source_invitee_id=u.user_id "
+                "WHERE u.referred_by IS NOT NULL ORDER BY u.created_at DESC LIMIT 100"
+            ).fetchall()
+        return jsonify({"referrals":[{"invitee_id":r[0],"username":r[1] or "","name":r[2] or "Player",
+            "inviter_id":r[3],"verified":bool(r[4]),"joined":r[5].strftime("%b %d, %Y") if r[5] else "",
+            "box_id":r[6],"box_status":r[7],"reward":r[8]} for r in rows]})
+    except PermissionError as e:
+        return jsonify({"error":str(e)}),403
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Unable to load referral records."}),500
 
 @web_app.get("/api/admin/withdrawals")
 def miniapp_admin_withdrawals():
@@ -2860,7 +2958,7 @@ def miniapp_admin_settings():
         _require_miniapp_admin()
         data=request.get_json(silent=True) or {}
         key=str(data.get("key","")); value=data.get("value")
-        limits={"min_withdrawal":(1,100000000),"referral_reward":(0,100000000),"box_jackpot_chance":(0,100),"box_daily_limit":(1,1)}
+        limits={"min_withdrawal":(1,100000000),"referral_box_min":(100,500000),"referral_box_max":(100,500000),"box_jackpot_chance":(0,100)}
         if key in ("box_jackpot_enabled",):
             if value not in (True,False,0,1,"0","1"): return jsonify({"error":"Invalid toggle value."}),400
             set_setting(key,"1" if str(value).lower() in ("true","1") else "0")
