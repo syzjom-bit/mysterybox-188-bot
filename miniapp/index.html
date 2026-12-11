@@ -191,7 +191,8 @@ async function playClaw(){
   }
   await new Promise(function(r){setTimeout(r,1800)});
   if(result.voucher_won){status.textContent="🏆 GRAND PRIZE! ₱1,000 VOUCHER!";toast("You won the ₱1,000 voucher!")}
-  else{status.textContent="🎉 You won +"+result.reward+" MP!";toast("+"+result.reward+" MP added to your wallet")}
+  else if(result.caught){status.textContent="🎉 You won +"+result.reward+" MP!";toast("+"+result.reward+" MP added to your wallet")}
+  else{status.textContent="The claw slipped. No prize this time.";toast("The prize slipped out. Use another free claw when available.")}
   await refreshMe(false);var updated=await api("/api/claw");renderClaw(updated);
  }catch(e){machine.classList.remove("playing");status.textContent=e.message;toast(e.message);var latest=await api("/api/claw").catch(function(){return null});if(latest)renderClaw(latest);else{btn.disabled=false;btn.textContent="TRY AGAIN"}}
 }
