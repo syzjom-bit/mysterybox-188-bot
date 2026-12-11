@@ -129,7 +129,7 @@ def api_me():
             weekly=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s AND referral_rewarded=1 AND created_at >= %s",(uid,monday)).fetchone()[0]
             earned_total=c.execute("SELECT COALESCE(SUM(amount_pesos),0) FROM withdrawals WHERE user_id=%s AND status IN ('Pending','Approved','Paid')",(uid,)).fetchone()[0]
         return jsonify({"user_id":uid,"weekly_referrals":weekly,"balance_pesos":float(r[1] or 0),"points":0,
-          "username":r[2] or u.get("username"),"first_name":r[3] or u.get("first_name") or "Player",
+          "username":r[2] or u.get("username"),"first_name":r[3] or u.get("first_name") or "Player","photo_url":u.get("photo_url",""),
           "last_name":r[4] or "","total_referrals":total,"valid_referrals":verified,
           "referral_earnings":float(earned or 0),"referral_link":f"https://t.me/{bot.get_me().username}?start={uid}",
           "is_admin":admin(uid),"min_withdrawal":float(setting("min_withdrawal","100")),
@@ -305,18 +305,18 @@ def withdraw():
     try:
         uid,_=auth(); d=request.get_json(silent=True) or {}
         amount=Decimal(str(d.get("amount","0"))).quantize(Decimal("0.01"))
-        name=str(d.get("name","")).strip(); number="".join(ch for ch in str(d.get("number","")) if ch.isdigit() or ch=="+")
         minimum=Decimal(setting("min_withdrawal","100"))
         if amount<minimum:return jsonify({"error":f"Minimum withdrawal is ₱{minimum:,.2f}."}),400
-        if len(name)<2 or len(name)>80:return jsonify({"error":"Enter a valid GCash account name."}),400
-        if not (len(number)==11 and number.startswith("09")):return jsonify({"error":"Enter a valid GCash number."}),400
         with db() as c:
+            pm=c.execute("SELECT method,account_name,account_number FROM dana_payment_methods WHERE user_id=%s",(uid,)).fetchone()
+            if not pm:return jsonify({"error":"Add your withdrawal account first."}),400
+            method,name,number=pm
             pending=c.execute("SELECT 1 FROM withdrawals WHERE user_id=%s AND status='Pending'",(uid,)).fetchone()
             if pending:return jsonify({"error":"You already have a pending withdrawal."}),409
             cur=c.execute("UPDATE users SET balance_pesos=balance_pesos-%s WHERE user_id=%s AND balance_pesos>=%s",(amount,uid,amount))
             if cur.rowcount!=1:return jsonify({"error":"Insufficient balance."}),400
             wid=c.execute("INSERT INTO withdrawals(user_id,points,amount_pesos,status,payout_details) VALUES(%s,0,%s,'Pending',%s) RETURNING id",
-              (uid,amount,f"GCash Name: {name}\nGCash Number: {number}")).fetchone()[0]
+              (uid,amount,f"{method} Name: {name}\nAccount Number: {number}")).fetchone()[0]
         try:bot.send_message(ADMIN_ID,f"💸 DanaPlus withdrawal #{wid}\nUser: {uid}\nAmount: ₱{amount:,.2f}\n{name} · {number}")
         except Exception:pass
         return jsonify({"id":wid,"status":"Pending"})
