@@ -2649,7 +2649,16 @@ def miniapp_challenge_answer():
 
 @web_app.post("/api/box/open")
 def miniapp_box_open():
-    """One free daily box opening, awarded atomically against the shared MP wallet."""
+    """Legacy endpoint retired; new Mystery Boxes are opened from the verified inventory."""
+    try:
+        _miniapp_user()
+        return jsonify({"error":"Daily box opening has moved to your Box Collection. Open an earned box there."}),410
+    except ValueError as e:
+        return _miniapp_auth_error(e)
+    except Exception:
+        return jsonify({"error":"Mystery Box is unavailable."}),500
+
+def _legacy_box_open_disabled():
     try:
         uid, _ = _miniapp_user()
         today = datetime.now(PH_TIMEZONE).date().isoformat()
@@ -2697,8 +2706,12 @@ def miniapp_box_history():
     try:
         uid, _ = _miniapp_user()
         with connect() as db:
-            rows = db.execute("SELECT id,reward,is_jackpot,created_at FROM box_openings WHERE user_id=? ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
-        return jsonify({"history":[{"id":r[0],"reward":r[1],"jackpot":bool(r[2]),"date":r[3].strftime("%b %d, %Y %I:%M %p") if r[3] else ""} for r in rows]})
+            legacy = db.execute("SELECT id,reward,is_jackpot,created_at FROM box_openings WHERE user_id=? ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
+            referral = db.execute("SELECT id,reward,opened_at FROM mystery_boxes WHERE owner_id=? AND status='opened' ORDER BY opened_at DESC LIMIT 30",(uid,)).fetchall()
+        history=[{"id":r[0],"reward":r[1],"jackpot":bool(r[2]),"date":r[3].strftime("%b %d, %Y %I:%M %p") if r[3] else "","type":"Daily Box"} for r in legacy]
+        history.extend([{"id":r[0],"reward":r[1],"jackpot":False,"date":r[2].strftime("%b %d, %Y %I:%M %p") if r[2] else "","type":"Referral Box"} for r in referral])
+        history.sort(key=lambda x:x["date"],reverse=True)
+        return jsonify({"history":history[:40]})
     except ValueError as e:
         return _miniapp_auth_error(e)
     except Exception:
