@@ -1399,18 +1399,18 @@ def callbacks(call):
             row = db.execute("SELECT daily_spin_date,points FROM users WHERE user_id=?", (uid,)).fetchone()
         last_spin, balance = row if row else (None, 0)
         if last_spin == today:
-            show_page(call, "🎡 <b>DAILY SPIN</b>\\n━━━━━━━━━━━━━━━━━━\\nYou have already used your spin today. Come back tomorrow!\\n\\n⭐ Balance: <b>{:,} MP</b>".format(balance), back_to_home_menu())
+            show_page(call, "🎡 <b>DAILY SPIN</b>\n━━━━━━━━━━━━━━━━━━\nYou have already used your spin today. Come back tomorrow!\n\n⭐ Balance: <b>{:,} MP</b>".format(balance), back_to_home_menu())
         else:
             kb = InlineKeyboardMarkup(row_width=1)
             kb.add(InlineKeyboardButton("🎡 SPIN NOW", callback_data="spin:roll"))
             kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
             spin_text = (
-                "🎡 <b>MYSTERY DAILY SPIN</b>\\n━━━━━━━━━━━━━━━━━━\\n"
-                "One free spin every day!\\n\\n"
-                f"🎁 Possible prizes (base reward: <b>{spin_base:,} MP</b>):\\n"
-                f"• 0 MP — 10%\\n• {spin_base:,} MP — 45%\\n"
-                f"• {spin_base * 2:,} MP — 30%\\n• {spin_base * 5:,} MP — 12%\\n"
-                f"• {spin_base * 10:,} MP — 3%\\n\\n"
+                "🎡 <b>MYSTERY DAILY SPIN</b>\n━━━━━━━━━━━━━━━━━━\n"
+                "One free spin every day!\n\n"
+                f"🎁 Possible prizes (base reward: <b>{spin_base:,} MP</b>):\n"
+                f"• 0 MP — 10%\n• {spin_base:,} MP — 45%\n"
+                f"• {spin_base * 2:,} MP — 30%\n• {spin_base * 5:,} MP — 12%\n"
+                f"• {spin_base * 10:,} MP — 3%\n\n"
                 "One free spin per Philippines calendar day. Tap below when ready."
             )
             show_page(call, spin_text, kb)
@@ -1431,10 +1431,10 @@ def callbacks(call):
             balance = balance_row[0] if balance_row else 0
         if not spun:
             bot.answer_callback_query(call.id, "You already used today's spin.", show_alert=True)
-            show_page(call, "🎡 <b>DAILY SPIN</b>\\n\\nYou have already used your free spin today. Come back tomorrow!\\n\\n⭐ Balance: <b>{:,} MP</b>".format(balance), back_to_home_menu())
+            show_page(call, "🎡 <b>DAILY SPIN</b>\n\nYou have already used your free spin today. Come back tomorrow!\n\n⭐ Balance: <b>{:,} MP</b>".format(balance), back_to_home_menu())
         else:
             bot.answer_callback_query(call.id, "Your spin result is ready!")
-            show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\\n━━━━━━━━━━━━━━━━━━\\n🎁 You won: <b>+{:,} MP</b>\\n\\n⭐ New balance: <b>{:,} MP</b>\\n💵 Cash value: <b>₱{:,.2f}</b>\\n\\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
+            show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\n━━━━━━━━━━━━━━━━━━\n🎁 You won: <b>+{:,} MP</b>\n\n⭐ New balance: <b>{:,} MP</b>\n💵 Cash value: <b>₱{:,.2f}</b>\n\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
     elif data == "promotions":
         bot.send_message(chat_id, "📢 <b>PROMOTIONS</b>\n\nNo promotions available right now. Stay tuned for upcoming rewards!", parse_mode="HTML")
     elif data == "support":
@@ -1474,7 +1474,7 @@ def callbacks(call):
     elif data == "admin:set_daily_bonus":
         current = get_int_setting("daily_bonus", 5, 0, 100000000)
         pending_actions[uid] = {"step": "set_daily_bonus"}
-        bot.send_message(chat_id, f"🎁 <b>DAILY BONUS SETTINGS</b>\nCurrent bonus: <b>{current} MP</b>\n\nSend the new daily bonus in MP (0 to 100,000,000). Send /cancel to stop.", parse_mode="HTML")
+        bot.send_message(chat_id, f"🎡 <b>DAILY SPIN SETTINGS</b>\nCurrent bonus: <b>{current} MP</b>\n\nSend the new daily bonus in MP (0 to 100,000,000). Send /cancel to stop.", parse_mode="HTML")
     elif data == "admin:set_game_reward":
         current = get_game_reward()
         pending_actions[uid] = {"step":"set_game_reward"}
@@ -1775,7 +1775,7 @@ def handle_pending_action(message):
             return
         setting_map = {
             "set_challenge_referrals": ("challenge_referrals", "Mystery Challenge unlock requirement", " valid referrals"),
-            "set_daily_bonus": ("daily_bonus", "Daily Bonus", " MP"),
+            "set_daily_bonus": ("daily_bonus", "Daily Spin base reward", " MP"),
             "set_game_reward": ("game_reward", "Correct-answer game reward", " MP"),
             "set_referral_reward": ("referral_reward", "Valid-referral reward", " MP"),
         }
