@@ -177,7 +177,7 @@ def progress():
             invites=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s",(uid,)).fetchone()[0]
             first_paid=bool(c.execute("SELECT 1 FROM withdrawals WHERE user_id=%s AND status='Paid' LIMIT 1",(uid,)).fetchone())
             games=c.execute("SELECT COUNT(*) FROM dana_game_rounds WHERE user_id=%s AND completed=TRUE AND created_at::date=%s",(uid,today)).fetchone()[0]
-        first_task=bool(checkin or spin or games)
+        first_task=bool(games)
         flags={"first_task":first_task,"checkin":checkin,"payment_method":payment,"invite":invites>0,"first_withdrawal":first_paid}
         return jsonify({"tasks_done":sum(1 for v in flags.values() if v),"tasks_total":5,"tasks":flags,"games_today":games})
     except ValueError as e:return auth_error(e)
