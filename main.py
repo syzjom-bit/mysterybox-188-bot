@@ -244,9 +244,6 @@ with connect() as db:
     db.execute("""CREATE TABLE IF NOT EXISTS claw_plays (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE, credit_id BIGINT NOT NULL UNIQUE REFERENCES claw_credits(id), reward_mp BIGINT NOT NULL DEFAULT 0, voucher_won BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
     db.execute("""CREATE TABLE IF NOT EXISTS claw_voucher_winner (id INTEGER PRIMARY KEY CHECK(id=1), user_id BIGINT REFERENCES users(user_id), play_id BIGINT REFERENCES claw_plays(id), claimed BOOLEAN NOT NULL DEFAULT FALSE, withdrawal_id BIGINT, won_at TIMESTAMPTZ)""")
     db.execute("INSERT INTO claw_voucher_winner(id) VALUES(1) ON CONFLICT(id) DO NOTHING")
-    # Backfill one claw for each referral already verified before this feature launched.
-    # The unique invitee constraint makes this safe to run on every deployment.
-    db.execute("INSERT INTO claw_credits(owner_id,source_invitee_id,status) SELECT referred_by,user_id,'available' FROM users WHERE referral_rewarded=1 AND referred_by IS NOT NULL ON CONFLICT(source_invitee_id) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_min','100') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_max','200') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("UPDATE app_settings SET setting_value='200' WHERE setting_key='referral_box_max' AND setting_value='500'")
@@ -1256,11 +1253,6 @@ def award_referral_if_qualified(invited_user_id):
             "VALUES(?,?,'referral','unopened') ON CONFLICT(source_invitee_id) DO NOTHING",
             (inviter_id, invited_user_id)
         )
-        db.execute(
-            "INSERT INTO claw_credits(owner_id,source_invitee_id,status) "
-            "VALUES(?,?,'available') ON CONFLICT(source_invitee_id) DO NOTHING",
-            (inviter_id, invited_user_id)
-        )
         balance_row = db.execute("SELECT points FROM users WHERE user_id=?", (inviter_id,)).fetchone()
         balance = balance_row[0] if balance_row else 0
         box_count = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND status='unopened'", (inviter_id,)).fetchone()[0]
@@ -1268,8 +1260,6 @@ def award_referral_if_qualified(invited_user_id):
         bot.send_message(
             inviter_id,
             "🎁 <b>YOUR INVITE REWARDS ARE READY!</b>\n━━━━━━━━━━━━━━━━━━\n"
-            "Your invited friend completed all 15 Starter Questions.\n\n"
-            "You received 1 Mystery Box (100–200 MP) and 1 free Robot Claw (50–100 MP, with a one-time ₱1,000 voucher grand prize).\n\n"
             f"📦 Unopened boxes: <b>{box_count}</b>\n"
             f"⭐ Current wallet balance: <b>{balance:,} MP</b>",
             parse_mode="HTML",
@@ -2411,9 +2401,6 @@ def miniapp_me():
             box_count = db.execute("SELECT COUNT(*) FROM box_openings WHERE user_id=?", (uid,)).fetchone()[0]
             box_last = db.execute("SELECT reward,is_jackpot,created_at FROM box_openings WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
             unopened_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND status='unopened'", (uid,)).fetchone()[0]
-            claw_available = db.execute("SELECT COUNT(*) FROM claw_credits WHERE owner_id=? AND status='available'", (uid,)).fetchone()[0]
-            claw_used = db.execute("SELECT COUNT(*) FROM claw_credits WHERE owner_id=? AND status='used'", (uid,)).fetchone()[0]
-            voucher_state = db.execute("SELECT user_id,claimed FROM claw_voucher_winner WHERE id=1").fetchone()
             opened_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND status='opened'", (uid,)).fetchone()[0]
             referral_boxes = db.execute("SELECT COUNT(*) FROM mystery_boxes WHERE owner_id=? AND box_type='referral'", (uid,)).fetchone()[0]
         pending = total - valid
@@ -2434,10 +2421,6 @@ def miniapp_me():
             "box_daily_limit": get_int_setting("box_daily_limit",1,1,1),
             "unopened_boxes": unopened_boxes, "opened_boxes": opened_boxes,
             "referral_boxes": referral_boxes,
-            "claw_available": claw_available, "claw_used": claw_used,
-            "claw_voucher_claimed": bool(voucher_state and voucher_state[1]),
-            "claw_voucher_won_by_me": bool(voucher_state and voucher_state[0] == uid),
-            "claw_voucher_claimed_by_me": bool(voucher_state and voucher_state[0] == uid and voucher_state[1])
         })
     except ValueError as e:
         return _miniapp_auth_error(e)
@@ -2973,23 +2956,15 @@ def miniapp_admin_verify_referral(invitee_id):
             )
             box=cur.fetchone()
             box_id=box[0] if box else None
-            claw_cur=db.execute(
-                "INSERT INTO claw_credits(owner_id,source_invitee_id,status) "
-                "VALUES(?,?,'available') ON CONFLICT(source_invitee_id) DO NOTHING RETURNING id",
-                (invitee[0],invitee_id)
-            )
-            claw_credit=claw_cur.fetchone()
-            claw_credit_id=claw_credit[0] if claw_credit else None
             owner=db.execute("SELECT points,first_name FROM users WHERE user_id=?",(invitee[0],)).fetchone()
         try:
             bot.send_message(invitee[0],
                 "🎁 <b>YOUR REFERRAL HAS BEEN VERIFIED!</b>\n"
-                "A Mystery Box and 1 free Robot Claw have been added to your rewards. Your claw can win 50–100 MP or the one-time ₱1,000 voucher.",
+
                 parse_mode="HTML",reply_markup=main_menu())
         except Exception:
             pass
-        return jsonify({"verified":True,"box_id":box_id,"claw_credit_id":claw_credit_id,"owner_id":invitee[0]})
-    except PermissionError as e:
+admin verify response    except PermissionError as e:
         return jsonify({"error":str(e)}),403
     except ValueError as e:
         return _miniapp_auth_error(e)
