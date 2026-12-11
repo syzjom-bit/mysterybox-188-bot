@@ -1,5 +1,5 @@
 import os, json, time, hmac, hashlib, random, threading
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 import psycopg
@@ -463,11 +463,25 @@ def admin_command(message):
     if message.from_user.id==ADMIN_ID:
         bot.send_message(message.chat.id,"DanaPlus admin access is enabled. Open the Mini App to manage withdrawals.")
 
-def run_web():
-    app.run(host="0.0.0.0",port=PORT,threaded=True,use_reloader=False)
+WEBHOOK_SECRET=hashlib.sha256(TOKEN.encode()).hexdigest()[:32]
 
-threading.Thread(target=run_web,daemon=True,name="danaplus-web").start()
+@app.post("/telegram/webhook")
+def telegram_webhook():
+    supplied=request.headers.get("X-Telegram-Bot-Api-Secret-Token","")
+    if not hmac.compare_digest(supplied,WEBHOOK_SECRET):return "Forbidden",403
+    try:
+        update=telebot.types.Update.de_json(request.get_data(as_text=True))
+        bot.process_new_updates([update])
+        return "OK",200
+    except Exception as e:
+        print("Telegram webhook processing error:",e)
+        return "Error",500
+
 if MINI_APP_URL:
+    parts=urlsplit(MINI_APP_URL)
+    webhook_url=urlunsplit((parts.scheme,parts.netloc,"/telegram/webhook","",""))
+    bot.set_webhook(url=webhook_url,secret_token=WEBHOOK_SECRET,allowed_updates=["message","callback_query"])
     try:bot.set_chat_menu_button(menu_button=telebot.types.MenuButtonWebApp(text="Open App",web_app=WebAppInfo(url=MINI_APP_URL)))
     except Exception as e:print("Menu button setup warning:",e)
-bot.infinity_polling(skip_pending=True)
+
+app.run(host="0.0.0.0",port=PORT,threaded=True,use_reloader=False)
