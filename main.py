@@ -1528,6 +1528,9 @@ def callbacks(call):
         with connect() as db:
             jackpot = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1").fetchone()
         status = "already claimed" if jackpot and jackpot[0] else "still available — 1% chance per correct answer"
+        word_menu_kb = InlineKeyboardMarkup(row_width=1)
+        word_menu_kb.add(InlineKeyboardButton("▶️ PLAY WORD SCRAMBLE", callback_data="word:next"))
+        word_menu_kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
         show_page(
             call,
             "🔤 <b>WORD SCRAMBLE</b>\n━━━━━━━━━━━━━━━━━━\n"
@@ -1537,7 +1540,7 @@ def callbacks(call):
             "Before the jackpot is claimed: 10–50 MP per correct answer.\n"
             "After it is claimed: 10–100 MP per correct answer.\n"
             "The jackpot can be won by one player only.",
-            InlineKeyboardMarkup().add(InlineKeyboardButton("▶️ PLAY WORD SCRAMBLE", callback_data="word:next"))
+            word_menu_kb
         )
     elif data == "word:next":
         start_word_scramble(uid, chat_id)
