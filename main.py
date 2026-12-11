@@ -65,6 +65,10 @@ def setup():
         c.execute("""CREATE TABLE IF NOT EXISTS dana_spin_claims(
           user_id BIGINT NOT NULL,claim_date TEXT NOT NULL,reward NUMERIC(14,2) NOT NULL,
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(user_id,claim_date))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS dana_spin_events(
+          id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL,reward NUMERIC(14,2) NOT NULL,
+          result TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_dana_spin_events_user ON dana_spin_events(user_id,created_at DESC)")
         c.execute("""CREATE TABLE IF NOT EXISTS dana_payment_methods(
           user_id BIGINT PRIMARY KEY,method TEXT NOT NULL DEFAULT 'GCash',
           account_name TEXT NOT NULL,account_number TEXT NOT NULL,
@@ -147,7 +151,7 @@ def daily_leaderboard():
         with db() as c:
             rows=c.execute("""WITH rewards AS (
               SELECT user_id,reward AS amount FROM dana_daily_claims WHERE claim_date=%s
-              UNION ALL SELECT user_id,reward FROM dana_spin_claims WHERE claim_date=%s
+              UNION ALL SELECT user_id,reward FROM dana_spin_events WHERE created_at::date=%s
               UNION ALL SELECT user_id,reward_amount FROM dana_game_rounds WHERE completed=TRUE AND created_at::date=%s
             ), totals AS (SELECT user_id,SUM(amount) AS amount FROM rewards GROUP BY user_id)
             SELECT u.user_id,COALESCE(u.first_name,u.username,'Player'),t.amount
@@ -155,7 +159,7 @@ def daily_leaderboard():
             ORDER BY t.amount DESC,u.user_id ASC LIMIT 10""",(today,today,today)).fetchall()
             mine=c.execute("""SELECT COALESCE(SUM(amount),0) FROM (
               SELECT reward AS amount FROM dana_daily_claims WHERE user_id=%s AND claim_date=%s
-              UNION ALL SELECT reward FROM dana_spin_claims WHERE user_id=%s AND claim_date=%s
+              UNION ALL SELECT reward FROM dana_spin_events WHERE user_id=%s AND created_at::date=%s
               UNION ALL SELECT reward_amount FROM dana_game_rounds WHERE user_id=%s AND completed=TRUE AND created_at::date=%s
             ) q""",(uid,today,uid,today,uid,today)).fetchone()[0]
         return jsonify({"my_earnings":float(mine or 0),"entries":[{"name":x[1],"amount":float(x[2] or 0)} for x in rows]})
@@ -168,7 +172,7 @@ def progress():
         uid,_=auth(); today=datetime.now(PH).date().isoformat()
         with db() as c:
             checkin=bool(c.execute("SELECT 1 FROM dana_daily_claims WHERE user_id=%s AND claim_date=%s",(uid,today)).fetchone())
-            spin=bool(c.execute("SELECT 1 FROM dana_spin_claims WHERE user_id=%s AND claim_date=%s",(uid,today)).fetchone())
+            spin=bool(c.execute("SELECT 1 FROM dana_spin_events WHERE user_id=%s AND created_at::date=%s LIMIT 1",(uid,today)).fetchone())
             payment=bool(c.execute("SELECT 1 FROM dana_payment_methods WHERE user_id=%s",(uid,)).fetchone())
             invites=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s",(uid,)).fetchone()[0]
             first_paid=bool(c.execute("SELECT 1 FROM withdrawals WHERE user_id=%s AND status='Paid' LIMIT 1",(uid,)).fetchone())
@@ -186,11 +190,11 @@ def activity():
         with db() as c:
             ws=c.execute("SELECT id,amount_pesos,status,created_at FROM withdrawals WHERE user_id=%s ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
             ds=c.execute("SELECT claim_date,reward FROM dana_daily_claims WHERE user_id=%s ORDER BY claim_date DESC LIMIT 30",(uid,)).fetchall()
-            ss=c.execute("SELECT claim_date,reward,created_at FROM dana_spin_claims WHERE user_id=%s ORDER BY created_at DESC LIMIT 30",(uid,)).fetchall()
+            ss=c.execute("SELECT result,reward,created_at FROM dana_spin_events WHERE user_id=%s ORDER BY created_at DESC LIMIT 30",(uid,)).fetchall()
             gs=c.execute("SELECT id,completed,reward_amount,created_at FROM dana_game_rounds WHERE user_id=%s AND completed=TRUE ORDER BY id DESC LIMIT 30",(uid,)).fetchall()
         for x in ws:items.append({"type":"Withdrawal","amount":float(x[1] or 0),"status":x[2],"date":x[3].isoformat() if x[3] else ""})
         for x in ds:items.append({"type":"Daily check-in","amount":float(x[1] or 0),"status":"Completed","date":x[0]})
-        for x in ss:items.append({"type":"Lucky Spin","amount":float(x[1] or 0),"status":"Completed","date":x[2].isoformat() if x[2] else x[0]})
+        for x in ss:items.append({"type":"Lucky Spin","amount":float(x[1] or 0),"status":x[0],"date":x[2].isoformat() if x[2] else ""})
         for x in gs:items.append({"type":"Guess the Flag","amount":float(x[2] or 0),"status":"Completed","date":x[3].isoformat() if x[3] else ""})
         items.sort(key=lambda x:x["date"],reverse=True)
         return jsonify({"activity":items[:50]})
@@ -259,25 +263,31 @@ def game_answer():
 @app.get("/api/lucky-spin")
 def lucky_spin_status():
     try:
-        uid,_=auth(); today=datetime.now(PH).date().isoformat()
-        with db() as c:
-            row=c.execute("SELECT reward FROM dana_spin_claims WHERE user_id=%s AND claim_date=%s",(uid,today)).fetchone()
+        uid,_=auth(); now=datetime.now(PH)
+        with db() as c:row=c.execute("SELECT created_at FROM dana_spin_events WHERE user_id=%s ORDER BY created_at DESC LIMIT 1",(uid,)).fetchone()
         configured=Decimal(setting("spin_reward","0.00"))>0
-        return jsonify({"available":configured and not bool(row),"claimed":bool(row),"configured":configured})
+        cooldown=timedelta(hours=6)
+        remaining=cooldown-(now-row[0]) if row else timedelta(0)
+        available=configured and remaining.total_seconds()<=0
+        next_at=(now+remaining).isoformat() if not available and configured else ""
+        return jsonify({"available":available,"spins_left":1 if available else 0,"next_spin_at":next_at,"configured":configured})
     except ValueError as e:return auth_error(e)
     except Exception:return jsonify({"error":"Unable to load Lucky Spin."}),500
 
 @app.post("/api/lucky-spin")
 def lucky_spin_claim():
     try:
-        uid,_=auth(); today=datetime.now(PH).date().isoformat()
+        uid,_=auth(); now=datetime.now(PH)
         configured=Decimal(setting("spin_reward","0.00")).quantize(Decimal("0.01"))
         if configured<=0:return jsonify({"error":"Lucky Spin prizes are not configured by the administrator yet."}),409
-        result=random.choices(["No luck this time","Try again","Prize"],weights=[35,25,40],k=1)[0]
-        reward=configured if result=="Prize" else Decimal("0.00")
         with db() as c:
-            cur=c.execute("INSERT INTO dana_spin_claims(user_id,claim_date,reward) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",(uid,today,reward))
-            if cur.rowcount!=1:return jsonify({"error":"Today's Lucky Spin has already been used."}),409
+            c.execute("SELECT pg_advisory_xact_lock(%s)",(uid,))
+            last=c.execute("SELECT created_at FROM dana_spin_events WHERE user_id=%s ORDER BY created_at DESC LIMIT 1",(uid,)).fetchone()
+            if last and (now-last[0]).total_seconds()<21600:
+                return jsonify({"error":"Your next free spin is not ready yet."}),409
+            result=random.choices(["No luck this time","Try again","Prize"],weights=[35,25,40],k=1)[0]
+            reward=configured if result=="Prize" else Decimal("0.00")
+            c.execute("INSERT INTO dana_spin_events(user_id,reward,result) VALUES(%s,%s,%s)",(uid,reward,result))
             if reward>0:c.execute("UPDATE users SET balance_pesos=balance_pesos+%s WHERE user_id=%s",(reward,uid))
             bal=c.execute("SELECT balance_pesos FROM users WHERE user_id=%s",(uid,)).fetchone()[0]
         return jsonify({"reward":float(reward),"result":result,"balance_pesos":float(bal),"claimed":True})
