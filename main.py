@@ -245,7 +245,8 @@ with connect() as db:
     db.execute("""CREATE TABLE IF NOT EXISTS claw_voucher_winner (id INTEGER PRIMARY KEY CHECK(id=1), user_id BIGINT REFERENCES users(user_id), play_id BIGINT REFERENCES claw_plays(id), claimed BOOLEAN NOT NULL DEFAULT FALSE, withdrawal_id BIGINT, won_at TIMESTAMPTZ)""")
     db.execute("INSERT INTO claw_voucher_winner(id) VALUES(1) ON CONFLICT(id) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_min','100') ON CONFLICT(setting_key) DO NOTHING")
-    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_max','500') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('referral_box_max','200') ON CONFLICT(setting_key) DO NOTHING")
+    db.execute("UPDATE app_settings SET setting_value='200' WHERE setting_key='referral_box_max' AND setting_value='500'")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_jackpot_chance','1') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_jackpot_enabled','1') ON CONFLICT(setting_key) DO NOTHING")
     db.execute("INSERT INTO app_settings(setting_key,setting_value) VALUES('box_daily_limit','1') ON CONFLICT(setting_key) DO NOTHING")
@@ -2454,7 +2455,7 @@ def miniapp_boxes():
         return jsonify({
             "unopened": counts[0] or 0, "opened": counts[1] or 0,
             "reward_min": get_int_setting("referral_box_min",100,100,500000),
-            "reward_max": get_int_setting("referral_box_max",500,100,500000),
+            "reward_max": get_int_setting("referral_box_max",200,100,500000),
             "boxes": [{"id":r[0],"type":r[1],"status":r[2],"reward":r[3],
                 "created":r[4].strftime("%b %d, %Y") if r[4] else "",
                 "opened_at":r[5].strftime("%b %d, %Y %I:%M %p") if r[5] else ""} for r in rows]
@@ -2472,7 +2473,7 @@ def miniapp_open_referral_box(box_id):
         if not allowed:
             return jsonify({"error":f"Mystery Box opening is locked. Admins and members with 5 verified invites can open boxes. Your progress: {valid_referrals}/5."}),403
         minimum = get_int_setting("referral_box_min",100,100,500000)
-        maximum = get_int_setting("referral_box_max",500,100,500000)
+        maximum = get_int_setting("referral_box_max",200,100,500000)
         if maximum < minimum:
             maximum = minimum
         with connect() as db:
@@ -2881,7 +2882,7 @@ def miniapp_admin_overview():
             "unopened_boxes":unopened_boxes,"opened_boxes":opened_boxes,"box_rewards_paid":referral_box_rewards,
             "settings":{"min_withdrawal":get_min_withdrawal(),
                 "referral_box_min":get_int_setting("referral_box_min",100,100,500000),
-                "referral_box_max":get_int_setting("referral_box_max",500,100,500000),
+                "referral_box_max":get_int_setting("referral_box_max",200,100,500000),
                 "box_jackpot_chance":get_int_setting("box_jackpot_chance",1,0,100),
                 "box_jackpot_enabled":get_setting("box_jackpot_enabled","1")=="1"},
             "jackpot":{"claimed":bool(jackpot and jackpot[0]),"winner_id":jackpot[0] if jackpot else None,
