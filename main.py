@@ -61,6 +61,7 @@ def setup():
         c.execute("""CREATE TABLE IF NOT EXISTS dana_daily_claims(
           user_id BIGINT NOT NULL,claim_date TEXT NOT NULL,reward NUMERIC(14,2) NOT NULL,
           PRIMARY KEY(user_id,claim_date))""")
+        c.execute("ALTER TABLE dana_daily_claims ADD COLUMN IF NOT EXISTS streak_day INTEGER NOT NULL DEFAULT 1")
         c.execute("""CREATE TABLE IF NOT EXISTS dana_spin_claims(
           user_id BIGINT NOT NULL,claim_date TEXT NOT NULL,reward NUMERIC(14,2) NOT NULL,
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(user_id,claim_date))""")
@@ -228,14 +229,16 @@ def lucky_spin_status():
 def lucky_spin_claim():
     try:
         uid,_=auth(); today=datetime.now(PH).date().isoformat()
-        reward=Decimal(setting("spin_reward","0.00")).quantize(Decimal("0.01"))
-        if reward<=0:return jsonify({"error":"Lucky Spin prizes are not configured by the administrator yet."}),409
+        configured=Decimal(setting("spin_reward","0.00")).quantize(Decimal("0.01"))
+        if configured<=0:return jsonify({"error":"Lucky Spin prizes are not configured by the administrator yet."}),409
+        result=random.choices(["No luck this time","Try again","Prize"],weights=[35,25,40],k=1)[0]
+        reward=configured if result=="Prize" else Decimal("0.00")
         with db() as c:
             cur=c.execute("INSERT INTO dana_spin_claims(user_id,claim_date,reward) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",(uid,today,reward))
             if cur.rowcount!=1:return jsonify({"error":"Today's Lucky Spin has already been used."}),409
-            c.execute("UPDATE users SET balance_pesos=balance_pesos+%s WHERE user_id=%s",(reward,uid))
+            if reward>0:c.execute("UPDATE users SET balance_pesos=balance_pesos+%s WHERE user_id=%s",(reward,uid))
             bal=c.execute("SELECT balance_pesos FROM users WHERE user_id=%s",(uid,)).fetchone()[0]
-        return jsonify({"reward":float(reward),"balance_pesos":float(bal),"claimed":True})
+        return jsonify({"reward":float(reward),"result":result,"balance_pesos":float(bal),"claimed":True})
     except ValueError as e:return auth_error(e)
     except Exception:return jsonify({"error":"Unable to process Lucky Spin."}),500
 
@@ -267,22 +270,30 @@ def save_payment_method():
 @app.get("/api/daily")
 def daily_status():
     try:
-        uid,_=auth(); today=datetime.now(PH).date().isoformat()
-        with db() as c:r=c.execute("SELECT reward FROM dana_daily_claims WHERE user_id=%s AND claim_date=%s",(uid,today)).fetchone()
-        return jsonify({"claimed":bool(r),"reward":float(r[0]) if r else float(setting("daily_reward","1.00"))})
+        uid,_=auth(); today=datetime.now(PH).date(); yesterday=(today-timedelta(days=1)).isoformat()
+        with db() as c:
+            r=c.execute("SELECT reward,streak_day FROM dana_daily_claims WHERE user_id=%s AND claim_date=%s",(uid,today.isoformat())).fetchone()
+            prev=c.execute("SELECT streak_day FROM dana_daily_claims WHERE user_id=%s AND claim_date=%s",(uid,yesterday)).fetchone()
+        streak=int(r[1]) if r else (int(prev[0])%7+1 if prev else 1)
+        rewards=[Decimal("0.50"),Decimal("0.90"),Decimal("1.00"),Decimal("1.50"),Decimal("2.00"),Decimal("3.00"),Decimal("10.00")]
+        return jsonify({"claimed":bool(r),"streak_day":streak,"reward":float(r[0]) if r else float(rewards[streak-1])})
     except ValueError as e:return auth_error(e)
     except Exception:return jsonify({"error":"Unable to load daily check-in."}),500
 
 @app.post("/api/daily/spin")
 def daily_claim():
     try:
-        uid,_=auth(); today=datetime.now(PH).date().isoformat(); reward=Decimal(setting("daily_reward","1.00"))
+        uid,_=auth(); today=datetime.now(PH).date(); today_s=today.isoformat(); yesterday=(today-timedelta(days=1)).isoformat()
+        rewards=[Decimal("0.50"),Decimal("0.90"),Decimal("1.00"),Decimal("1.50"),Decimal("2.00"),Decimal("3.00"),Decimal("10.00")]
         with db() as c:
-            cur=c.execute("INSERT INTO dana_daily_claims(user_id,claim_date,reward) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",(uid,today,reward))
+            prev=c.execute("SELECT streak_day FROM dana_daily_claims WHERE user_id=%s AND claim_date=%s",(uid,yesterday)).fetchone()
+            streak=(int(prev[0])%7+1) if prev else 1
+            reward=rewards[streak-1]
+            cur=c.execute("INSERT INTO dana_daily_claims(user_id,claim_date,reward,streak_day) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",(uid,today_s,reward,streak))
             if cur.rowcount!=1:return jsonify({"error":"Daily reward already claimed."}),409
             c.execute("UPDATE users SET balance_pesos=balance_pesos+%s WHERE user_id=%s",(reward,uid))
             bal=c.execute("SELECT balance_pesos FROM users WHERE user_id=%s",(uid,)).fetchone()[0]
-        return jsonify({"reward":float(reward),"balance_pesos":float(bal),"points":0})
+        return jsonify({"reward":float(reward),"streak_day":streak,"balance_pesos":float(bal),"points":0})
     except ValueError as e:return auth_error(e)
     except Exception:return jsonify({"error":"Unable to claim daily reward."}),500
 
