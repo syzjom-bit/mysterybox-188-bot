@@ -982,41 +982,41 @@ def referral_text(user_id):
     username = get_bot_username()
     link = f"https://t.me/{username}?start={user_id}"
     total, pending, valid, remaining, required = referral_counts(user_id)
-    progress_message = (
-        f"🎯 <b>VALID INVITES: {valid}/{required}</b>\n"
-        f"{progress_bar(valid, required)}\n"
-        + (f"Only <b>{remaining}</b> more valid invite(s) to unlock Mystery Challenge 188.\n\n"
-           if remaining else "🎉 <b>Mystery Challenge 188 is unlocked!</b>\n\n")
-    )
+    reward = get_referral_reward()
+    progress_pct = int((valid / required) * 100) if required else 100
+    progress_pct = min(100, progress_pct)
     return (
-        "👥 <b>REFER & EARN</b>\n"
-        f"🎁 Earn <b>+{get_referral_reward()} MP</b> for every valid referral.\n\n"
-        + progress_message
-        + "📊 <b>REFERRAL COUNTER</b>\n"
-        f"👥 Total Invited: <b>{total}</b>\n"
-        f"⏳ Pending Referrals: <b>{pending}</b>\n"
-        f"✅ Valid Referrals: <b>{valid}</b>\n"
-        f"🎯 Remaining Invites: <b>{remaining}</b>\n\n"
-        "<b>How it works</b>\n"
-        "1. Invite a new friend using your link.\n"
-        "2. They must complete all 15 Starter Questions (10 Picture + 5 Emoji).\n"
-        f"3. You receive {get_referral_reward()} MP automatically.\n\n"
-        "✅ Wrong answers count.\n"
-        "⏳ Reward stays pending until all 15 are completed.\n\n"
-        "🔗 <b>YOUR REFERRAL LINK</b>\n"
+        "👥 <b>INVITE FRIENDS • EARN REWARDS</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🎁 <b>+{reward:,} MP</b> for every verified referral\n\n"
+        "📊 <b>YOUR REFERRAL DASHBOARD</b>\n"
+        f"👥 Invited: <b>{total}</b>     ⏳ Pending: <b>{pending}</b>\n"
+        f"✅ Verified: <b>{valid}</b>\n"
+        f"🎯 Challenge progress: <b>{valid}/{required}</b> ({progress_pct}%)\n"
+        f"{progress_bar(valid, required)}\n"
+        + (f"🚀 <b>{remaining} more verified invite(s)</b> to unlock Mystery Challenge 188!\n\n"
+           if remaining else "🏆 <b>MYSTERY CHALLENGE 188 UNLOCKED!</b>\n\n")
+        + "⚡ <b>HOW TO EARN</b>\n"
+        "1. Share your personal invite link.\n"
+        "2. Your friend joins through your link.\n"
+        "3. They complete all 15 Starter Questions (10 Picture + 5 Emoji).\n"
+        f"4. You receive <b>+{reward:,} MP</b> automatically.\n\n"
+        "ℹ️ Wrong answers count. Rewards are credited once after all 15 questions are completed.\n\n"
+        "🔗 <b>YOUR PERSONAL INVITE LINK</b>\n"
         f"<code>{html.escape(link)}</code>\n\n"
-        "Tap the button below to share your personal invitation."
+        "Tap <b>INVITE FRIENDS</b> below to share your link."
     )
-
 
 def referral_share_keyboard(user_id):
     username = get_bot_username()
     link = f"https://t.me/{username}?start={user_id}"
     share_text = (
-        "🎁 Join me on MysteryBox 188!\n"
-        "Play Mystery Picture and Emoji Decode, complete the 15 Starter Questions, "
-        "and earn Mystery Points.\n\n"
-        "Start here: " + link
+        "🎁 You're invited to MysteryBox 188!\n\n"
+        "🎮 Play Mystery Picture and Emoji Decode\n"
+        "⭐ Earn Mystery Points by completing games\n"
+        "🎡 Get a free Daily Spin every day\n"
+        "👥 Invite friends and earn referral rewards\n\n"
+        "Join here: " + link
     )
     share_url = "https://t.me/share/url?url=" + quote(link, safe="") + "&text=" + quote(share_text, safe="")
     kb = InlineKeyboardMarkup(row_width=1)
@@ -1465,13 +1465,20 @@ def callbacks(call):
             kb.add(InlineKeyboardButton("🎡 SPIN NOW", callback_data="spin:roll"))
             kb.add(InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home"))
             spin_text = (
-                "🎡 <b>MYSTERY DAILY SPIN</b>\n━━━━━━━━━━━━━━━━━━\n"
-                "One free spin every day!\n\n"
-                f"🎁 Possible prizes (base reward: <b>{spin_base:,} MP</b>):\n"
-                f"• 0 MP — 10%\n• {spin_base:,} MP — 45%\n"
-                f"• {spin_base * 2:,} MP — 30%\n• {spin_base * 5:,} MP — 12%\n"
-                f"• {spin_base * 10:,} MP — 3%\n\n"
-                "One free spin per Philippines calendar day. Tap below when ready."
+                "🎡 <b>DAILY SPIN</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "🎁 <b>ONE FREE SPIN EVERY DAY!</b>\n"
+                "Try your luck and win Mystery Points.\n\n"
+                "🏆 <b>PRIZE BOARD</b>\n"
+                f"🟡 {spin_base:,} MP  •  45% chance\n"
+                f"🟢 {spin_base * 2:,} MP  •  30% chance\n"
+                f"🔵 {spin_base * 5:,} MP  •  12% chance\n"
+                f"🟣 {spin_base * 10:,} MP  •  3% chance\n"
+                "⚪ 0 MP  •  10% chance\n\n"
+                "👇 <b>READY TO SPIN?</b>\n"
+                "Tap SPIN NOW to reveal your prize.\n"
+                "Your reward is added to your balance automatically.\n\n"
+                "⏰ One free spin per Philippines calendar day."
             )
             show_page(call, spin_text, kb)
     elif data == "spin:roll":
@@ -1497,7 +1504,7 @@ def callbacks(call):
             prize_index = next(i for i, (amount, _) in enumerate(prizes) if amount == prize)
             try:
                 animation = make_daily_spin_animation(prize_index, base)
-                bot.send_animation(chat_id, animation, caption="🎡 <b>DAILY SPIN</b> — Your wheel has stopped!", parse_mode="HTML")
+                bot.send_animation(chat_id, animation, caption="🎡 <b>DAILY SPIN COMPLETE!</b>\\nYour wheel has stopped. Check your reward below!", parse_mode="HTML")
             except Exception as exc:
                 print(f"Daily spin animation error: {exc}")
             show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\n━━━━━━━━━━━━━━━━━━\n🎁 You won: <b>+{:,} MP</b>\n\n⭐ New balance: <b>{:,} MP</b>\n💵 Cash value: <b>₱{:,.2f}</b>\n\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
