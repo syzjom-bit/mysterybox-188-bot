@@ -1267,10 +1267,9 @@ def award_referral_if_qualified(invited_user_id):
     try:
         bot.send_message(
             inviter_id,
-            "🎁 <b>YOU RECEIVED A MYSTERY BOX!</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "🎁 <b>YOUR INVITE REWARDS ARE READY!</b>\n━━━━━━━━━━━━━━━━━━\n"
             "Your invited friend completed all 15 Starter Questions.\n\n"
-            "A new Referral Box has been added to your Box Collection. "
-            "Open it in the MysteryBox 188 Mini App to reveal a server-generated reward of 100–500 MP.\n\n"
+            "You received 1 Mystery Box (100–200 MP) and 1 free Robot Claw (50–100 MP, with a one-time ₱1,000 voucher grand prize).\n\n"
             f"📦 Unopened boxes: <b>{box_count}</b>\n"
             f"⭐ Current wallet balance: <b>{balance:,} MP</b>",
             parse_mode="HTML",
