@@ -140,6 +140,23 @@ def api_me():
     except ValueError as e: return auth_error(e)
     except Exception: return jsonify({"error":"Unable to load your DanaPlus profile."}),500
 
+@app.get("/api/progress")
+def progress():
+    try:
+        uid,_=auth(); today=datetime.now(PH).date().isoformat()
+        with db() as c:
+            checkin=bool(c.execute("SELECT 1 FROM dana_daily_claims WHERE user_id=%s AND claim_date=%s",(uid,today)).fetchone())
+            spin=bool(c.execute("SELECT 1 FROM dana_spin_claims WHERE user_id=%s AND claim_date=%s",(uid,today)).fetchone())
+            payment=bool(c.execute("SELECT 1 FROM dana_payment_methods WHERE user_id=%s",(uid,)).fetchone())
+            invites=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s",(uid,)).fetchone()[0]
+            first_paid=bool(c.execute("SELECT 1 FROM withdrawals WHERE user_id=%s AND status='Paid' LIMIT 1",(uid,)).fetchone())
+            games=c.execute("SELECT COUNT(*) FROM dana_game_rounds WHERE user_id=%s AND completed=TRUE AND created_at::date=%s",(uid,today)).fetchone()[0]
+        first_task=bool(checkin or spin or games)
+        flags={"first_task":first_task,"checkin":checkin,"payment_method":payment,"invite":invites>0,"first_withdrawal":first_paid}
+        return jsonify({"tasks_done":sum(1 for v in flags.values() if v),"tasks_total":5,"tasks":flags,"games_today":games})
+    except ValueError as e:return auth_error(e)
+    except Exception:return jsonify({"error":"Unable to load task progress."}),500
+
 @app.get("/api/activity")
 def activity():
     try:
@@ -335,7 +352,7 @@ def admin_settings():
         if not admin(uid):return jsonify({"error":"Admin access required."}),403
         d=request.get_json(silent=True) or {}
         reward=Decimal(str(d.get("spin_reward","0"))).quantize(Decimal("0.01"))
-        if reward<0 or reward>Decimal("10000"):return jsonify({"error":"Spin reward must be between ₱0 and ₱10,000."}),400
+        if reward<0 or reward>Decimal("1000"):return jsonify({"error":"Spin reward must be between ₱0 and ₱1,000."}),400
         with db() as c:
             c.execute("INSERT INTO dana_settings(setting_key,setting_value) VALUES('spin_reward',%s) ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value",(str(reward),))
         return jsonify({"saved":True,"spin_reward":float(reward)})
