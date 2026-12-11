@@ -513,7 +513,7 @@ def admin_menu():
         InlineKeyboardButton("📊 Statistics", callback_data="admin:stats"),
         InlineKeyboardButton("⚙️ Withdrawal Limit", callback_data="admin:set_withdrawal"),
         InlineKeyboardButton("🔐 Challenge Referrals", callback_data="admin:set_referrals"),
-        InlineKeyboardButton("🎁 Daily Bonus", callback_data="admin:set_daily_bonus"),
+        InlineKeyboardButton("🎡 Daily Spin Settings", callback_data="admin:set_daily_bonus"),
         InlineKeyboardButton("⭐ Game Reward", callback_data="admin:set_game_reward"),
         InlineKeyboardButton("👥 Referral Reward", callback_data="admin:set_referral_reward"),
         InlineKeyboardButton("🎮 Challenge Stats", callback_data="admin:challenge_stats"),
@@ -1372,7 +1372,7 @@ def callbacks(call):
                 "⚠️ <b>INSUFFICIENT BALANCE</b>\n"
                 f"You need <b>{shortfall:,} more MP</b> to unlock withdrawals.\n\n"
                 "🎮 Keep playing and earning Mystery Points!\n"
-                "Complete games and claim your Daily Bonus.",
+                "Complete games and use your Daily Spin.",
                 parse_mode="HTML"
             )
         else:
