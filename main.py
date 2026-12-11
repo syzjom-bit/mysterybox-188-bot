@@ -1482,6 +1482,20 @@ def callbacks(call):
     chat_id = call.message.chat.id
     data = call.data
 
+    # Player navigation and games are Mini App-only now. This also safely redirects
+    # old Telegram keyboards that may still be visible in earlier chat messages.
+    player_callbacks = {"home","games","picture","emoji","daily","profile","refer","withdraw","support","m188:menu","m188:continue","word:menu","word:next"}
+    if data in player_callbacks or data.startswith(("play:","answer:","word:answer:","m188:answer:")):
+        launch = InlineKeyboardMarkup(row_width=1)
+        if MINI_APP_URL:
+            launch.add(InlineKeyboardButton("🚀 OPEN MYSTERYBOX 188", web_app=telebot.types.WebAppInfo(url=MINI_APP_URL)))
+        bot.send_message(chat_id,
+            "🎮 <b>MYSTERYBOX 188 HAS MOVED INTO THE MINI APP</b>\\n"
+            "Games, Daily Spin, Wallet, Referrals, Profile and Support are now available in one place.\\n\\n"
+            "Tap below to continue.",
+            parse_mode="HTML", reply_markup=launch)
+        return
+
     # Enforce eligibility for every Word Scramble callback, including direct/stale buttons.
     if data == "word:menu" or data == "word:next" or data.startswith("word:answer:"):
         allowed, valid_referrals = word_scramble_access(uid)
