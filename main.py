@@ -50,7 +50,7 @@ def setup():
         c.execute("ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ")
         c.execute("""CREATE TABLE IF NOT EXISTS dana_settings(
           setting_key TEXT PRIMARY KEY,setting_value TEXT NOT NULL)""")
-        defaults={"min_withdrawal":"100","game_reward":"1.00","daily_reward":"1.00"}
+        defaults={"min_withdrawal":"100","game_reward":"1.00","daily_reward":"1.00","spin_reward":"0.00"}
         for k,v in defaults.items():
             c.execute("INSERT INTO dana_settings VALUES(%s,%s) ON CONFLICT(setting_key) DO NOTHING",(k,v))
         c.execute("""CREATE TABLE IF NOT EXISTS dana_game_rounds(
@@ -60,6 +60,13 @@ def setup():
         c.execute("""CREATE TABLE IF NOT EXISTS dana_daily_claims(
           user_id BIGINT NOT NULL,claim_date TEXT NOT NULL,reward NUMERIC(14,2) NOT NULL,
           PRIMARY KEY(user_id,claim_date))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS dana_spin_claims(
+          user_id BIGINT NOT NULL,claim_date TEXT NOT NULL,reward NUMERIC(14,2) NOT NULL,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(user_id,claim_date))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS dana_payment_methods(
+          user_id BIGINT PRIMARY KEY,method TEXT NOT NULL DEFAULT 'GCash',
+          account_name TEXT NOT NULL,account_number TEXT NOT NULL,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_dana_withdrawals_user ON withdrawals(user_id,id DESC)")
 setup()
 
@@ -165,6 +172,57 @@ def game_answer():
         return jsonify({"correct":correct,"reward":float(reward),"points":0,"balance_pesos":float(bal),"message":"Correct answer!" if correct else "Try again!"})
     except ValueError as e:return auth_error(e)
     except Exception:return jsonify({"error":"Unable to record answer."}),500
+
+@app.get("/api/lucky-spin")
+def lucky_spin_status():
+    try:
+        uid,_=auth(); today=datetime.now(PH).date().isoformat()
+        with db() as c:
+            row=c.execute("SELECT reward FROM dana_spin_claims WHERE user_id=%s AND claim_date=%s",(uid,today)).fetchone()
+        configured=Decimal(setting("spin_reward","0.00"))>0
+        return jsonify({"available":configured and not bool(row),"claimed":bool(row),"configured":configured})
+    except ValueError as e:return auth_error(e)
+    except Exception:return jsonify({"error":"Unable to load Lucky Spin."}),500
+
+@app.post("/api/lucky-spin")
+def lucky_spin_claim():
+    try:
+        uid,_=auth(); today=datetime.now(PH).date().isoformat()
+        reward=Decimal(setting("spin_reward","0.00")).quantize(Decimal("0.01"))
+        if reward<=0:return jsonify({"error":"Lucky Spin prizes are not configured by the administrator yet."}),409
+        with db() as c:
+            cur=c.execute("INSERT INTO dana_spin_claims(user_id,claim_date,reward) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",(uid,today,reward))
+            if cur.rowcount!=1:return jsonify({"error":"Today's Lucky Spin has already been used."}),409
+            c.execute("UPDATE users SET balance_pesos=balance_pesos+%s WHERE user_id=%s",(reward,uid))
+            bal=c.execute("SELECT balance_pesos FROM users WHERE user_id=%s",(uid,)).fetchone()[0]
+        return jsonify({"reward":float(reward),"balance_pesos":float(bal),"claimed":True})
+    except ValueError as e:return auth_error(e)
+    except Exception:return jsonify({"error":"Unable to process Lucky Spin."}),500
+
+@app.get("/api/payment-method")
+def get_payment_method():
+    try:
+        uid,_=auth()
+        with db() as c:r=c.execute("SELECT method,account_name,account_number FROM dana_payment_methods WHERE user_id=%s",(uid,)).fetchone()
+        return jsonify({"method":r[0],"account_name":r[1],"account_number":r[2]} if r else {"method":"GCash","account_name":"","account_number":""})
+    except ValueError as e:return auth_error(e)
+    except Exception:return jsonify({"error":"Unable to load payment method."}),500
+
+@app.post("/api/payment-method")
+def save_payment_method():
+    try:
+        uid,_=auth(); d=request.get_json(silent=True) or {}
+        name=str(d.get("account_name","")).strip()
+        number="".join(ch for ch in str(d.get("account_number","")) if ch.isdigit())
+        if len(name)<2 or len(name)>80:return jsonify({"error":"Enter a valid GCash account name."}),400
+        if len(number)!=11 or not number.startswith("09"):return jsonify({"error":"Enter a valid GCash mobile number."}),400
+        with db() as c:
+            c.execute("""INSERT INTO dana_payment_methods(user_id,method,account_name,account_number)
+              VALUES(%s,'GCash',%s,%s) ON CONFLICT(user_id) DO UPDATE SET
+              method='GCash',account_name=EXCLUDED.account_name,account_number=EXCLUDED.account_number,updated_at=CURRENT_TIMESTAMP""",(uid,name,number))
+        return jsonify({"saved":True,"method":"GCash"})
+    except ValueError as e:return auth_error(e)
+    except Exception:return jsonify({"error":"Unable to save payment method."}),500
 
 @app.get("/api/daily")
 def daily_status():
