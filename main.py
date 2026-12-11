@@ -125,14 +125,16 @@ def api_me():
     try:
         uid,u=auth(); r,total,verified,earned,withdrawals=get_user(uid)
         now=datetime.now(PH); monday=(now-timedelta(days=now.weekday())).replace(hour=0,minute=0,second=0,microsecond=0)
-        with db() as c: weekly=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s AND referral_rewarded=1 AND created_at >= %s",(uid,monday)).fetchone()[0]
+        with db() as c:
+            weekly=c.execute("SELECT COUNT(*) FROM users WHERE referred_by=%s AND referral_rewarded=1 AND created_at >= %s",(uid,monday)).fetchone()[0]
+            earned_total=c.execute("SELECT COALESCE(SUM(amount_pesos),0) FROM withdrawals WHERE user_id=%s AND status IN ('Pending','Approved','Paid')",(uid,)).fetchone()[0]
         return jsonify({"user_id":uid,"weekly_referrals":weekly,"balance_pesos":float(r[1] or 0),"points":0,
           "username":r[2] or u.get("username"),"first_name":r[3] or u.get("first_name") or "Player",
           "last_name":r[4] or "","total_referrals":total,"valid_referrals":verified,
           "referral_earnings":float(earned or 0),"referral_link":f"https://t.me/{bot.get_me().username}?start={uid}",
           "is_admin":admin(uid),"min_withdrawal":float(setting("min_withdrawal","100")),
           "member_since":r[6].strftime("%b %Y") if r[6] else "",
-          "total_earned":float((r[1] or 0)+earned),
+          "total_earned":float((r[1] or 0)+earned_total),
           "total_withdrawn":float(earned or 0),
           "withdrawals":[{"id":x[0],"amount_pesos":float(x[1] or 0),"status":x[2],"created_at":x[3].isoformat() if x[3] else ""} for x in withdrawals]})
     except ValueError as e: return auth_error(e)
