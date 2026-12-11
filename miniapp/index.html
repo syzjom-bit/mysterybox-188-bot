@@ -182,8 +182,14 @@ async function playClaw(){
   var grab=document.getElementById("clawGrabber");if(grab)grab.classList.add("closed");
   status.textContent="Grabbing the prize…";await new Promise(function(r){setTimeout(r,650)});
   var toys=document.querySelectorAll(".claw-toy");
-  machine.classList.add("success");if(toys.length)toys[Math.floor(x/20)%toys.length].classList.add("caught");
-  status.textContent="Strong grip! Lifting your prize…";await new Promise(function(r){setTimeout(r,1800)});
+  if(result.caught){
+   machine.classList.add("success");if(toys.length)toys[Math.floor(x/20)%toys.length].classList.add("caught");
+   status.textContent="Strong grip! Lifting your prize…";
+  }else{
+   machine.classList.add("fail");if(toys.length)toys[Math.floor(x/20)%toys.length].classList.add("slip");
+   status.textContent="Oops! The claw slipped and the prize fell back.";
+  }
+  await new Promise(function(r){setTimeout(r,1800)});
   if(result.voucher_won){status.textContent="🏆 GRAND PRIZE! ₱1,000 VOUCHER!";toast("You won the ₱1,000 voucher!")}
   else{status.textContent="🎉 You won +"+result.reward+" MP!";toast("+"+result.reward+" MP added to your wallet")}
   await refreshMe(false);var updated=await api("/api/claw");renderClaw(updated);
