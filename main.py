@@ -2658,49 +2658,6 @@ def miniapp_box_open():
     except Exception:
         return jsonify({"error":"Mystery Box is unavailable."}),500
 
-def _legacy_box_open_disabled():
-    try:
-        uid, _ = _miniapp_user()
-        today = datetime.now(PH_TIMEZONE).date().isoformat()
-        with connect() as db:
-            # Serialize simultaneous taps from the same member.
-            user_row = db.execute("SELECT points FROM users WHERE user_id=? FOR UPDATE", (uid,)).fetchone()
-            if not user_row:
-                return jsonify({"error":"Your account could not be loaded."}),404
-            prior = db.execute("SELECT reward,is_jackpot FROM box_openings WHERE user_id=? AND open_date=?", (uid,today)).fetchone()
-            if prior:
-                return jsonify({"error":"You have already opened today's Mystery Box. Come back tomorrow.","opened_today":True,"reward":prior[0],"jackpot":bool(prior[1])}),409
-
-            db.execute("INSERT INTO word_scramble_jackpot(id) VALUES(1) ON CONFLICT(id) DO NOTHING")
-            jackpot_row = db.execute("SELECT claimed_by FROM word_scramble_jackpot WHERE id=1 FOR UPDATE").fetchone()
-            jackpot_available = not (jackpot_row and jackpot_row[0])
-            jackpot_enabled = get_setting("box_jackpot_enabled","1") == "1"
-            chance = get_int_setting("box_jackpot_chance",1,0,100)
-            jackpot_won = bool(jackpot_available and jackpot_enabled and chance > 0 and random.randint(1,100) <= chance)
-
-            if jackpot_won:
-                reward = 3000
-                db.execute("UPDATE word_scramble_jackpot SET claimed_by=?,claimed_at=CURRENT_TIMESTAMP WHERE id=1 AND claimed_by IS NULL",(uid,))
-            elif jackpot_available:
-                reward = random.randint(10,50)
-            else:
-                reward = random.randint(10,100)
-
-            db.execute("INSERT INTO box_openings(user_id,open_date,reward,is_jackpot) VALUES(?,?,?,?)",(uid,today,reward,jackpot_won))
-            db.execute("UPDATE users SET points=points+? WHERE user_id=?",(reward,uid))
-            balance = db.execute("SELECT points FROM users WHERE user_id=?",(uid,)).fetchone()[0]
-            total = db.execute("SELECT COUNT(*) FROM box_openings WHERE user_id=?",(uid,)).fetchone()[0]
-
-        return jsonify({
-            "reward":reward,"jackpot":jackpot_won,"points":balance,
-            "cash_value":cash_value(balance),"openings_count":total,
-            "message":"You found the one-time 3,000 MP Mystery Jackpot!" if jackpot_won else "Your Mystery Box reward has been added to your wallet."
-        })
-    except ValueError as e:
-        return _miniapp_auth_error(e)
-    except Exception:
-        return jsonify({"error":"Your Mystery Box could not be opened. Please try again."}),500
-
 @web_app.get("/api/box/history")
 def miniapp_box_history():
     try:
