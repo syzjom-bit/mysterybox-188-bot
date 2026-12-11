@@ -304,12 +304,12 @@ def word_scramble_access(user_id):
 def word_scramble_locked_text(valid_referrals):
     remaining = max(0, WORD_SCRAMBLE_REQUIRED_REFERRALS - valid_referrals)
     return (
-        "🔒 <b>WORD SCRAMBLE LOCKED</b>\\n"
-        "━━━━━━━━━━━━━━━━━━\\n"
+        "🔒 <b>WORD SCRAMBLE LOCKED</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
         "Invite 5 friends and have each one complete all 15 Starter Questions "
-        "to unlock Word Scramble.\\n\\n"
-        f"✅ Verified referrals: <b>{valid_referrals}/5</b>\\n"
-        f"👥 More needed: <b>{remaining}</b>\\n"
+        "to unlock Word Scramble.\n\n"
+        f"✅ Verified referrals: <b>{valid_referrals}/5</b>\n"
+        f"👥 More needed: <b>{remaining}</b>\n"
         "Pending referrals do not count."
     )
 
@@ -1702,7 +1702,7 @@ def callbacks(call):
             prize_index = next(i for i, (amount, _) in enumerate(prizes) if amount == prize)
             try:
                 animation = make_daily_spin_animation(prize_index, base)
-                bot.send_animation(chat_id, animation, caption="🎡 <b>DAILY SPIN COMPLETE!</b>\\nYour wheel has stopped. Check your reward below!", parse_mode="HTML")
+                bot.send_animation(chat_id, animation, caption="🎡 <b>DAILY SPIN COMPLETE!</b>\nYour wheel has stopped. Check your reward below!", parse_mode="HTML")
             except Exception as exc:
                 print(f"Daily spin animation error: {exc}")
             show_page(call, "🎉 <b>YOUR DAILY SPIN RESULT</b>\n━━━━━━━━━━━━━━━━━━\n🎁 You won: <b>+{:,} MP</b>\n\n⭐ New balance: <b>{:,} MP</b>\n💵 Cash value: <b>₱{:,.2f}</b>\n\nCome back tomorrow for another free spin!".format(prize, balance, cash_value(balance)), back_to_home_menu())
